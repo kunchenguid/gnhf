@@ -1762,4 +1762,69 @@ describe("OpenCodeAgent", () => {
     const result = await agent.run("test split pw", "/repo");
     expect(result.output.summary).toBe("split ok");
   });
+
+  it("ignores parent OPENCODE_SERVER_USERNAME and OPENCODE_SERVER_PASSWORD when authenticating v2", async () => {
+    const prevUser = process.env.OPENCODE_SERVER_USERNAME;
+    const prevPass = process.env.OPENCODE_SERVER_PASSWORD;
+    process.env.OPENCODE_SERVER_USERNAME = "custom-user";
+    process.env.OPENCODE_SERVER_PASSWORD = "stale-env-password";
+
+    try {
+      const proc = createMockProcess();
+      mockSpawn.mockReturnValue(proc);
+
+      const agent = new OpenCodeAgent({
+        schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+        fetch: fetchMock as never,
+      });
+
+      const v2Sse = [
+        `data: ${JSON.stringify({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: '{"success":true,"summary":"env ignored","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+        `data: ${JSON.stringify({ id: "e2", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+      ];
+
+      const expectedAuth = `Basic ${Buffer.from("opencode:stdout-pw").toString("base64")}`;
+      fetchMock.mockImplementation(
+        async (input: unknown, init?: RequestInit) => {
+          const url = new URL(String(input)).pathname;
+          const method = init?.method ?? "GET";
+          if (url === "/global/health") {
+            return new Response("ok", { status: 200 });
+          }
+          if (url === "/session" && method === "POST") {
+            setTimeout(() => {
+              proc.stdout.emit(
+                "data",
+                Buffer.from("server password stdout-pw\n"),
+              );
+            }, 10);
+            return new Response('{"_tag":"NotFound"}', { status: 405 });
+          }
+          if (url === "/api/session" && method === "POST") {
+            const hdrs = new Headers(init?.headers);
+            expect(hdrs.get("authorization")).toBe(expectedAuth);
+            return jsonResponse({ data: { id: "ses_v2" } });
+          }
+          if (url === "/api/event") {
+            return sseResponse(v2Sse);
+          }
+          if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+            return jsonResponse({ data: { id: "msg_user" } });
+          }
+          if (url === "/api/session/ses_v2" && method === "DELETE") {
+            return new Response(null, { status: 204 });
+          }
+          throw new Error(`Unexpected fetch: ${method} ${url}`);
+        },
+      );
+
+      const result = await agent.run("test env ignored", "/repo");
+      expect(result.output.summary).toBe("env ignored");
+    } finally {
+      if (prevUser === undefined) delete process.env.OPENCODE_SERVER_USERNAME;
+      else process.env.OPENCODE_SERVER_USERNAME = prevUser;
+      if (prevPass === undefined) delete process.env.OPENCODE_SERVER_PASSWORD;
+      else process.env.OPENCODE_SERVER_PASSWORD = prevPass;
+    }
+  });
 });

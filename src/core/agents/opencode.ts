@@ -1452,11 +1452,7 @@ export class OpenCodeAgent implements Agent {
     server: OpenCodeServer,
     signal?: AbortSignal,
   ): Promise<void> {
-    if (
-      server.password ||
-      process.env.OPENCODE_SERVER_PASSWORD ||
-      server.closed
-    ) {
+    if (server.password || server.closed) {
       return;
     }
     const existing = extractServerPassword(server.stdout);
@@ -1499,14 +1495,11 @@ export class OpenCodeAgent implements Agent {
     }
     const headers = new Headers(options.headers);
     const serverPassword =
-      server.password ??
-      extractServerPassword(server.stdout) ??
-      process.env.OPENCODE_SERVER_PASSWORD;
+      server.password ?? extractServerPassword(server.stdout);
     if (serverPassword && !headers.has("authorization")) {
-      const username = process.env.OPENCODE_SERVER_USERNAME || "opencode";
       headers.set(
         "authorization",
-        `Basic ${Buffer.from(`${username}:${serverPassword}`).toString("base64")}`,
+        `Basic ${Buffer.from(`opencode:${serverPassword}`).toString("base64")}`,
       );
     }
     if (options.body !== undefined) {
