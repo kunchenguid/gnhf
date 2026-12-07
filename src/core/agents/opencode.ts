@@ -201,6 +201,13 @@ const BLANKET_PERMISSION_RULESET = [
   { permission: "*", pattern: "*", action: "allow" },
 ] as const;
 
+function extractServerPassword(stdout: string): string | undefined {
+  // Wait for a newline-terminated line so split stdout chunks never capture
+  // a truncated password prefix.
+  const match = stdout.match(/server password\s+(\S+)\r?\n/);
+  return match?.[1];
+}
+
 function redactServerOutput(text: string, password?: string): string {
   let redacted = text.replace(/(server password\s+)\S+/g, "$1<redacted>");
   if (password) {
@@ -615,9 +622,9 @@ export class OpenCodeAgent implements Agent {
       if (server.stdout.length > maxOutput) {
         server.stdout = server.stdout.slice(-maxOutput);
       }
-      const pwMatch = server.stdout.match(/server password\s+(\S+)/);
-      if (pwMatch?.[1]) {
-        server.password = pwMatch[1];
+      const pw = extractServerPassword(server.stdout);
+      if (pw) {
+        server.password = pw;
       }
     });
 
@@ -1441,15 +1448,60 @@ export class OpenCodeAgent implements Agent {
     return await response.text();
   }
 
+  private async waitForServerPassword(
+    server: OpenCodeServer,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (
+      server.password ||
+      process.env.OPENCODE_SERVER_PASSWORD ||
+      server.closed
+    ) {
+      return;
+    }
+    const existing = extractServerPassword(server.stdout);
+    if (existing) {
+      server.password = existing;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        server.child.stdout.off("data", onData);
+        server.child.off("close", finish);
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+      const onData = () => {
+        const pw = extractServerPassword(server.stdout);
+        if (pw) {
+          server.password = pw;
+          finish();
+        }
+      };
+      const timer = setTimeout(finish, 2_000);
+      server.child.stdout.on("data", onData);
+      server.child.on("close", finish);
+      signal?.addEventListener("abort", finish, { once: true });
+    });
+  }
+
   private async request(
     server: OpenCodeServer,
     path: string,
     options: RequestOptions,
   ): Promise<Response> {
+    if (server.apiVersion === 2) {
+      await this.waitForServerPassword(server, options.signal);
+    }
     const headers = new Headers(options.headers);
-    const pwMatch = server.stdout.match(/server password\s+(\S+)/);
     const serverPassword =
-      server.password ?? pwMatch?.[1] ?? process.env.OPENCODE_SERVER_PASSWORD;
+      server.password ??
+      extractServerPassword(server.stdout) ??
+      process.env.OPENCODE_SERVER_PASSWORD;
     if (serverPassword && !headers.has("authorization")) {
       const username = process.env.OPENCODE_SERVER_USERNAME || "opencode";
       headers.set(

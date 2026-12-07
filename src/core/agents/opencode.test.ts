@@ -1669,4 +1669,97 @@ describe("OpenCodeAgent", () => {
     expect(serializedLogs).not.toContain("super-secret-pw-123");
     expect(serializedLogs).toContain("server password <redacted>");
   });
+
+  it("redacts the v2 server password from startup errors and ready-failed logs", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    vi.mocked(appendDebugLog).mockClear();
+
+    const agent = new OpenCodeAgent({
+      schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+      fetch: fetchMock as never,
+    });
+
+    fetchMock.mockImplementation(async () => {
+      proc.stdout.emit(
+        "data",
+        Buffer.from(
+          "server listening on http://127.0.0.1:8765\nserver password super-secret-pw-123\n",
+        ),
+      );
+      proc.emit("close", 1, null);
+      throw new Error("connection refused");
+    });
+
+    let caughtError: unknown;
+    try {
+      await agent.run("test", "/repo");
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(Error);
+    expect((caughtError as Error).message).not.toContain("super-secret-pw-123");
+    expect((caughtError as Error).message).toContain(
+      "server password <redacted>",
+    );
+
+    const serializedLogs = JSON.stringify(vi.mocked(appendDebugLog).mock.calls);
+    expect(serializedLogs).not.toContain("super-secret-pw-123");
+    expect(serializedLogs).toContain("opencode:server:ready-failed");
+  });
+
+  it("waits for a newline-terminated v2 server password when stdout chunks are split", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    const agent = new OpenCodeAgent({
+      schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+      fetch: fetchMock as never,
+    });
+
+    const v2Sse = [
+      `data: ${JSON.stringify({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: '{"success":true,"summary":"split ok","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e2", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+    ];
+
+    const expectedAuth = `Basic ${Buffer.from("opencode:secret-pw").toString("base64")}`;
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit(
+          "data",
+          Buffer.from(
+            "server listening on http://127.0.0.1:8765\nserver password sec",
+          ),
+        );
+        return new Response("ok", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        setTimeout(() => {
+          proc.stdout.emit("data", Buffer.from("ret-pw\n"));
+        }, 10);
+        return new Response('{"_tag":"NotFound"}', { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        const hdrs = new Headers(init?.headers);
+        expect(hdrs.get("authorization")).toBe(expectedAuth);
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        return sseResponse(v2Sse);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const result = await agent.run("test split pw", "/repo");
+    expect(result.output.summary).toBe("split ok");
+  });
 });
