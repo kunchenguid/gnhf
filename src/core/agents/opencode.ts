@@ -48,7 +48,10 @@ interface OpenCodeMessageResponse {
 }
 
 interface OpenCodeSessionResponse {
-  id: string;
+  id?: string;
+  data?: {
+    id?: string;
+  };
 }
 
 interface OpenCodeStreamErrorInfo {
@@ -61,6 +64,15 @@ interface OpenCodeStreamEvent {
   directory?: string;
   type?: string;
   error?: OpenCodeStreamErrorInfo;
+  data?: {
+    sessionID?: string;
+    assistantMessageID?: string;
+    ordinal?: number;
+    delta?: string;
+    text?: string;
+    tokens?: OpenCodeTokens;
+    error?: OpenCodeStreamErrorInfo;
+  };
   payload?: {
     type?: string;
     error?: OpenCodeStreamErrorInfo;
@@ -144,11 +156,13 @@ interface OpenCodeDeps {
 }
 
 interface OpenCodeServer {
+  apiVersion: 1 | 2;
   baseUrl: string;
   child: ChildProcessWithoutNullStreams;
   closed: boolean;
   cwd: string;
   detached: boolean;
+  password?: string;
   port: number;
   readyPromise: Promise<void>;
   stderr: string;
@@ -186,6 +200,14 @@ type MessageRequestResult =
 const BLANKET_PERMISSION_RULESET = [
   { permission: "*", pattern: "*", action: "allow" },
 ] as const;
+
+function redactServerOutput(text: string, password?: string): string {
+  let redacted = text.replace(/(server password\s+)\S+/g, "$1<redacted>");
+  if (password) {
+    redacted = redacted.split(password).join("<redacted>");
+  }
+  return redacted;
+}
 
 function buildStructuredOutputFormat(schema: AgentOutputSchema) {
   return {
@@ -464,8 +486,18 @@ export class OpenCodeAgent implements Agent {
         sessionId,
         elapsedMs: Date.now() - runStartedAt,
         error: serializeError(error),
-        serverStderr: this.server?.stderr.slice(-2048),
-        serverStdout: this.server?.stdout.slice(-2048),
+        serverStderr: this.server
+          ? redactServerOutput(
+              this.server.stderr.slice(-2048),
+              this.server.password,
+            )
+          : undefined,
+        serverStdout: this.server
+          ? redactServerOutput(
+              this.server.stdout.slice(-2048),
+              this.server.password,
+            )
+          : undefined,
         serverClosed: this.server?.closed ?? true,
       });
       throw error;
@@ -527,6 +559,7 @@ export class OpenCodeAgent implements Agent {
     ) as unknown as ChildProcessWithoutNullStreams;
 
     const server: OpenCodeServer = {
+      apiVersion: 1,
       baseUrl: `http://127.0.0.1:${port}`,
       child,
       closed: false,
@@ -582,6 +615,10 @@ export class OpenCodeAgent implements Agent {
       if (server.stdout.length > maxOutput) {
         server.stdout = server.stdout.slice(-maxOutput);
       }
+      const pwMatch = server.stdout.match(/server password\s+(\S+)/);
+      if (pwMatch?.[1]) {
+        server.password = pwMatch[1];
+      }
     });
 
     child.stderr.on("data", (data: Buffer) => {
@@ -603,8 +640,8 @@ export class OpenCodeAgent implements Agent {
         port: server.port,
         code,
         signal: closeSignal,
-        stderr: server.stderr.slice(-2048),
-        stdout: server.stdout.slice(-2048),
+        stderr: redactServerOutput(server.stderr.slice(-2048), server.password),
+        stdout: redactServerOutput(server.stdout.slice(-2048), server.password),
       });
       if (this.server === server) {
         this.server = null;
@@ -632,8 +669,14 @@ export class OpenCodeAgent implements Agent {
           port,
           elapsedMs: Date.now() - spawnedAt,
           error: serializeError(error),
-          stderr: server.stderr.slice(-2048),
-          stdout: server.stdout.slice(-2048),
+          stderr: redactServerOutput(
+            server.stderr.slice(-2048),
+            server.password,
+          ),
+          stdout: redactServerOutput(
+            server.stdout.slice(-2048),
+            server.password,
+          ),
         });
         await this.shutdownServer();
         throw error;
@@ -664,7 +707,10 @@ export class OpenCodeAgent implements Agent {
       }
 
       if (server.closed) {
-        const output = server.stderr.trim() || server.stdout.trim();
+        const output = redactServerOutput(
+          server.stderr.trim() || server.stdout.trim(),
+          server.password,
+        );
         throw new Error(
           output
             ? `opencode exited before becoming ready: ${output}`
@@ -698,21 +744,67 @@ export class OpenCodeAgent implements Agent {
     cwd: string,
     signal?: AbortSignal,
   ): Promise<string> {
-    const response = await this.requestJSON<OpenCodeSessionResponse>(
-      server,
-      "/session",
-      {
-        method: "POST",
-        body: {
-          directory: cwd,
-          permission: BLANKET_PERMISSION_RULESET,
+    let response: OpenCodeSessionResponse;
+    if (server.apiVersion === 2) {
+      response = await this.requestJSON<OpenCodeSessionResponse>(
+        server,
+        "/api/session",
+        {
+          method: "POST",
+          body: {
+            directory: cwd,
+            permission: BLANKET_PERMISSION_RULESET,
+          },
+          signal,
         },
-        signal,
-      },
-    );
+      );
+    } else {
+      try {
+        response = await this.requestJSON<OpenCodeSessionResponse>(
+          server,
+          "/session",
+          {
+            method: "POST",
+            body: {
+              directory: cwd,
+              permission: BLANKET_PERMISSION_RULESET,
+            },
+            signal,
+          },
+        );
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!/failed with (404|405):/.test(msg)) {
+          throw error;
+        }
+        server.apiVersion = 2;
+        response = await this.requestJSON<OpenCodeSessionResponse>(
+          server,
+          "/api/session",
+          {
+            method: "POST",
+            body: {
+              directory: cwd,
+              permission: BLANKET_PERMISSION_RULESET,
+            },
+            signal,
+          },
+        );
+      }
+    }
 
-    appendDebugLog("opencode:session:create", { sessionId: response.id });
-    return response.id;
+    const sessionId = response.id ?? response.data?.id;
+    if (!sessionId) {
+      throw new Error("opencode createSession returned no session id");
+    }
+    if (response.data?.id && !response.id) {
+      server.apiVersion = 2;
+    }
+    appendDebugLog("opencode:session:create", {
+      sessionId,
+      apiVersion: server.apiVersion,
+    });
+    return sessionId;
   }
 
   private async streamMessage(
@@ -731,7 +823,8 @@ export class OpenCodeAgent implements Agent {
     ]);
     const streamStartedAt = Date.now();
     appendDebugLog("opencode:stream:start", { sessionId });
-    const eventResponse = await this.request(server, "/global/event", {
+    const eventPath = server.apiVersion === 2 ? "/api/event" : "/global/event";
+    const eventResponse = await this.request(server, eventPath, {
       method: "GET",
       headers: { accept: "text/event-stream" },
       signal: streamSignal,
@@ -797,7 +890,9 @@ export class OpenCodeAgent implements Agent {
           : Date.now() - streamStartedAt - lastEventAtMs,
       phaseTransitions: [...phaseTransitions],
       currentPhase,
-      sawSessionIdle: (eventCounts["session.idle"] ?? 0) > 0,
+      sawSessionIdle:
+        (eventCounts["session.idle"] ?? 0) > 0 ||
+        (eventCounts["session.execution.succeeded"] ?? 0) > 0,
     });
 
     const messagePostStartedAt = Date.now();
@@ -808,14 +903,25 @@ export class OpenCodeAgent implements Agent {
     let messageRequestError: unknown = null;
     const messageRequest = (async (): Promise<MessageRequestResult> => {
       try {
-        await this.request(server, `/session/${sessionId}/prompt_async`, {
+        const promptPath =
+          server.apiVersion === 2
+            ? `/api/session/${sessionId}/prompt`
+            : `/session/${sessionId}/prompt_async`;
+        const promptBody =
+          server.apiVersion === 2
+            ? {
+                text: prompt,
+                ...(this.model ? { model: toOpenCodeModel(this.model) } : {}),
+              }
+            : {
+                role: "user",
+                parts: [{ type: "text", text: prompt }],
+                format: buildStructuredOutputFormat(this.schema),
+                ...(this.model ? { model: toOpenCodeModel(this.model) } : {}),
+              };
+        await this.request(server, promptPath, {
           method: "POST",
-          body: {
-            role: "user",
-            parts: [{ type: "text", text: prompt }],
-            format: buildStructuredOutputFormat(this.schema),
-            ...(this.model ? { model: toOpenCodeModel(this.model) } : {}),
-          },
+          body: promptBody,
           signal,
         });
         appendDebugLog("opencode:message-post:end", {
@@ -927,6 +1033,51 @@ export class OpenCodeAgent implements Agent {
         return false;
       }
 
+      const v2Data = event.data;
+      if (
+        v2Data &&
+        v2Data.sessionID === sessionId &&
+        typeof event.type === "string"
+      ) {
+        const partKey = `${v2Data.assistantMessageID ?? "v2"}:${v2Data.ordinal ?? 0}`;
+        if (
+          event.type === "session.text.delta" &&
+          typeof v2Data.delta === "string"
+        ) {
+          const current = textParts.get(partKey);
+          emitText(
+            partKey,
+            `${current?.text ?? ""}${v2Data.delta}`,
+            "final_answer",
+          );
+          return false;
+        }
+        if (
+          event.type === "session.text.ended" &&
+          typeof v2Data.text === "string"
+        ) {
+          emitText(partKey, v2Data.text, "final_answer");
+          return false;
+        }
+        if (
+          (event.type === "session.step.ended" ||
+            event.type === "session.usage.updated") &&
+          v2Data.tokens
+        ) {
+          updateUsage(v2Data.assistantMessageID ?? sessionId, v2Data.tokens);
+          return false;
+        }
+        if (
+          event.type === "session.execution.failed" ||
+          event.type === "session.error"
+        ) {
+          streamErrorInfo = v2Data.error ??
+            event.error ?? { message: event.type };
+          return false;
+        }
+        return event.type === "session.execution.succeeded";
+      }
+
       const payload = event.payload;
       const properties = payload?.properties;
       if (!properties || properties.sessionID !== sessionId) return false;
@@ -992,7 +1143,7 @@ export class OpenCodeAgent implements Agent {
 
       try {
         const event = JSON.parse(dataLines.join("\n")) as OpenCodeStreamEvent;
-        noteEvent(event.payload?.type);
+        noteEvent(event.payload?.type ?? event.type);
         if (handleEvent(event)) {
           sawSessionIdle = true;
         }
@@ -1190,7 +1341,11 @@ export class OpenCodeAgent implements Agent {
     sessionId: string,
   ): Promise<void> {
     try {
-      await this.request(server, `/session/${sessionId}`, {
+      const path =
+        server.apiVersion === 2
+          ? `/api/session/${sessionId}`
+          : `/session/${sessionId}`;
+      await this.request(server, path, {
         method: "DELETE",
         timeoutMs: 1_000,
       });
@@ -1209,7 +1364,11 @@ export class OpenCodeAgent implements Agent {
     sessionId: string,
   ): Promise<void> {
     try {
-      await this.request(server, `/session/${sessionId}/abort`, {
+      const path =
+        server.apiVersion === 2
+          ? `/api/session/${sessionId}/interrupt`
+          : `/session/${sessionId}/abort`;
+      await this.request(server, path, {
         method: "POST",
         timeoutMs: 1_000,
       });
@@ -1288,6 +1447,16 @@ export class OpenCodeAgent implements Agent {
     options: RequestOptions,
   ): Promise<Response> {
     const headers = new Headers(options.headers);
+    const pwMatch = server.stdout.match(/server password\s+(\S+)/);
+    const serverPassword =
+      server.password ?? pwMatch?.[1] ?? process.env.OPENCODE_SERVER_PASSWORD;
+    if (serverPassword && !headers.has("authorization")) {
+      const username = process.env.OPENCODE_SERVER_USERNAME || "opencode";
+      headers.set(
+        "authorization",
+        `Basic ${Buffer.from(`${username}:${serverPassword}`).toString("base64")}`,
+      );
+    }
     if (options.body !== undefined) {
       headers.set("content-type", "application/json");
     }

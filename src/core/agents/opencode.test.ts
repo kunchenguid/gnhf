@@ -22,6 +22,7 @@ vi.mock("../debug-log.js", () => ({
 }));
 
 import { execFileSync, spawn } from "node:child_process";
+import { appendDebugLog } from "../debug-log.js";
 import { OpenCodeAgent } from "./opencode.js";
 import { buildAgentOutputSchema } from "./types.js";
 
@@ -1567,4 +1568,105 @@ describe("OpenCodeAgent", () => {
       "http://127.0.0.1:8765/global/health",
     );
   }, 15_000);
+
+  it("supports OpenCode v2 API (/api/session, Basic auth from server password, /api/event, /prompt, /interrupt)", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    const v2Sse = [
+      `data: ${JSON.stringify({ id: "e1", type: "server.connected", data: { stream: "s1" } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e2", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: '{"success":true,"summary":"v2 ' } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e3", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: 'ok","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e4", type: "session.step.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", tokens: { input: 42, output: 7, cache: { read: 10, write: 2 } } } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e5", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+    ];
+
+    const expectedAuth = `Basic ${Buffer.from("opencode:secret-pw").toString("base64")}`;
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit(
+          "data",
+          Buffer.from(
+            "server listening on http://127.0.0.1:8765\nserver password secret-pw\n",
+          ),
+        );
+        return new Response("<!doctype html>", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        return new Response('{"_tag":"NotFound"}', { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        const hdrs = new Headers(init?.headers);
+        expect(hdrs.get("authorization")).toBe(expectedAuth);
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        return sseResponse(v2Sse);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        expect(String(init?.body)).toContain('"text":"test v2');
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const result = await agent.run("test v2", "/repo");
+
+    expect(result.output.summary).toBe("v2 ok");
+    expect(result.usage).toEqual({
+      inputTokens: 42,
+      outputTokens: 7,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 2,
+    });
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([
+      "http://127.0.0.1:8765/global/health",
+      "http://127.0.0.1:8765/session",
+      "http://127.0.0.1:8765/api/session",
+      "http://127.0.0.1:8765/api/event",
+      "http://127.0.0.1:8765/api/session/ses_v2/prompt",
+      "http://127.0.0.1:8765/api/session/ses_v2",
+    ]);
+  });
+
+  it("redacts the v2 server password from debug logs and startup errors", async () => {
+    const proc = createMockProcess();
+    proc.kill = vi.fn(() => {
+      proc.emit("close", 0, null);
+      return true;
+    }) as never;
+    mockSpawn.mockReturnValue(proc);
+    vi.mocked(appendDebugLog).mockClear();
+
+    const agent = new OpenCodeAgent({
+      schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+      fetch: fetchMock as never,
+    });
+
+    fetchMock.mockImplementation(async (input: unknown) => {
+      const url = new URL(String(input)).pathname;
+      if (url === "/global/health") {
+        proc.stdout.emit(
+          "data",
+          Buffer.from(
+            "server listening on http://127.0.0.1:8765\nserver password super-secret-pw-123\n",
+          ),
+        );
+        return new Response("ok", { status: 200 });
+      }
+      return new Response("boom", { status: 500 });
+    });
+
+    await expect(agent.run("test", "/repo")).rejects.toThrow();
+    await agent.close();
+
+    const serializedLogs = JSON.stringify(vi.mocked(appendDebugLog).mock.calls);
+    expect(serializedLogs).not.toContain("super-secret-pw-123");
+    expect(serializedLogs).toContain("server password <redacted>");
+  });
 });
