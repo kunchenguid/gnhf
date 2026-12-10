@@ -22,6 +22,7 @@ vi.mock("../debug-log.js", () => ({
 }));
 
 import { execFileSync, spawn } from "node:child_process";
+import { appendDebugLog } from "../debug-log.js";
 import { OpenCodeAgent } from "./opencode.js";
 import { buildAgentOutputSchema } from "./types.js";
 
@@ -1567,4 +1568,706 @@ describe("OpenCodeAgent", () => {
       "http://127.0.0.1:8765/global/health",
     );
   }, 15_000);
+
+  it("supports OpenCode v2 API (/api/session, Basic auth from server password, /api/event, /prompt, /interrupt)", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    const v2Sse = [
+      `data: ${JSON.stringify({ id: "e1", type: "server.connected", data: { stream: "s1" } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e2", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: '{"success":true,"summary":"v2 ' } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e3", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: 'ok","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e4", type: "session.step.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", tokens: { input: 42, output: 7, cache: { read: 10, write: 2 } } } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e5", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+    ];
+
+    const expectedAuth = `Basic ${Buffer.from("opencode:secret-pw").toString("base64")}`;
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit(
+          "data",
+          Buffer.from(
+            "server listening on http://127.0.0.1:8765\nserver password secret-pw\n",
+          ),
+        );
+        return new Response("<!doctype html>", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        return new Response('{"_tag":"NotFound"}', { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        const hdrs = new Headers(init?.headers);
+        expect(hdrs.get("authorization")).toBe(expectedAuth);
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        return sseResponse(v2Sse);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        expect(String(init?.body)).toContain('"text":"test v2');
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const result = await agent.run("test v2", "/repo");
+
+    expect(result.output.summary).toBe("v2 ok");
+    expect(result.usage).toEqual({
+      inputTokens: 42,
+      outputTokens: 7,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 2,
+    });
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([
+      "http://127.0.0.1:8765/global/health",
+      "http://127.0.0.1:8765/session",
+      "http://127.0.0.1:8765/api/session",
+      "http://127.0.0.1:8765/api/event",
+      "http://127.0.0.1:8765/api/session/ses_v2/prompt",
+      "http://127.0.0.1:8765/api/session/ses_v2",
+    ]);
+  });
+
+  it("redacts the v2 server password from debug logs and startup errors", async () => {
+    const proc = createMockProcess();
+    proc.kill = vi.fn(() => {
+      proc.emit("close", 0, null);
+      return true;
+    }) as never;
+    mockSpawn.mockReturnValue(proc);
+    vi.mocked(appendDebugLog).mockClear();
+
+    const agent = new OpenCodeAgent({
+      schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+      fetch: fetchMock as never,
+    });
+
+    fetchMock.mockImplementation(async (input: unknown) => {
+      const url = new URL(String(input)).pathname;
+      if (url === "/global/health") {
+        proc.stdout.emit(
+          "data",
+          Buffer.from(
+            "server listening on http://127.0.0.1:8765\nserver password super-secret-pw-123\n",
+          ),
+        );
+        return new Response("ok", { status: 200 });
+      }
+      return new Response("boom", { status: 500 });
+    });
+
+    await expect(agent.run("test", "/repo")).rejects.toThrow();
+    await agent.close();
+
+    const serializedLogs = JSON.stringify(vi.mocked(appendDebugLog).mock.calls);
+    expect(serializedLogs).not.toContain("super-secret-pw-123");
+    expect(serializedLogs).toContain("server password <redacted>");
+  });
+
+  it("redacts the v2 server password from startup errors and ready-failed logs", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    vi.mocked(appendDebugLog).mockClear();
+
+    const agent = new OpenCodeAgent({
+      schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+      fetch: fetchMock as never,
+    });
+
+    fetchMock.mockImplementation(async () => {
+      proc.stdout.emit(
+        "data",
+        Buffer.from(
+          "server listening on http://127.0.0.1:8765\nserver password super-secret-pw-123\n",
+        ),
+      );
+      proc.emit("close", 1, null);
+      throw new Error("connection refused");
+    });
+
+    let caughtError: unknown;
+    try {
+      await agent.run("test", "/repo");
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(Error);
+    expect((caughtError as Error).message).not.toContain("super-secret-pw-123");
+    expect((caughtError as Error).message).toContain(
+      "server password <redacted>",
+    );
+
+    const serializedLogs = JSON.stringify(vi.mocked(appendDebugLog).mock.calls);
+    expect(serializedLogs).not.toContain("super-secret-pw-123");
+    expect(serializedLogs).toContain("opencode:server:ready-failed");
+  });
+
+  it("waits for a newline-terminated v2 server password when stdout chunks are split", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    const agent = new OpenCodeAgent({
+      schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+      fetch: fetchMock as never,
+    });
+
+    const v2Sse = [
+      `data: ${JSON.stringify({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: '{"success":true,"summary":"split ok","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e2", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+    ];
+
+    const expectedAuth = `Basic ${Buffer.from("opencode:secret-pw").toString("base64")}`;
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit(
+          "data",
+          Buffer.from(
+            "server listening on http://127.0.0.1:8765\nserver password sec",
+          ),
+        );
+        return new Response("ok", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        setTimeout(() => {
+          proc.stdout.emit("data", Buffer.from("ret-pw\n"));
+        }, 10);
+        return new Response('{"_tag":"NotFound"}', { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        const hdrs = new Headers(init?.headers);
+        expect(hdrs.get("authorization")).toBe(expectedAuth);
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        return sseResponse(v2Sse);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const result = await agent.run("test split pw", "/repo");
+    expect(result.output.summary).toBe("split ok");
+  });
+
+  it("ignores parent OPENCODE_SERVER_USERNAME and OPENCODE_SERVER_PASSWORD when authenticating v2", async () => {
+    const prevUser = process.env.OPENCODE_SERVER_USERNAME;
+    const prevPass = process.env.OPENCODE_SERVER_PASSWORD;
+    process.env.OPENCODE_SERVER_USERNAME = "custom-user";
+    process.env.OPENCODE_SERVER_PASSWORD = "stale-env-password";
+
+    try {
+      const proc = createMockProcess();
+      mockSpawn.mockReturnValue(proc);
+
+      const agent = new OpenCodeAgent({
+        schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+        fetch: fetchMock as never,
+      });
+
+      const v2Sse = [
+        `data: ${JSON.stringify({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: '{"success":true,"summary":"env ignored","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+        `data: ${JSON.stringify({ id: "e2", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+      ];
+
+      const expectedAuth = `Basic ${Buffer.from("opencode:stdout-pw").toString("base64")}`;
+      fetchMock.mockImplementation(
+        async (input: unknown, init?: RequestInit) => {
+          const url = new URL(String(input)).pathname;
+          const method = init?.method ?? "GET";
+          if (url === "/global/health") {
+            return new Response("ok", { status: 200 });
+          }
+          if (url === "/session" && method === "POST") {
+            setTimeout(() => {
+              proc.stdout.emit(
+                "data",
+                Buffer.from("server password stdout-pw\n"),
+              );
+            }, 10);
+            return new Response('{"_tag":"NotFound"}', { status: 405 });
+          }
+          if (url === "/api/session" && method === "POST") {
+            const hdrs = new Headers(init?.headers);
+            expect(hdrs.get("authorization")).toBe(expectedAuth);
+            return jsonResponse({ data: { id: "ses_v2" } });
+          }
+          if (url === "/api/event") {
+            return sseResponse(v2Sse);
+          }
+          if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+            return jsonResponse({ data: { id: "msg_user" } });
+          }
+          if (url === "/api/session/ses_v2" && method === "DELETE") {
+            return new Response(null, { status: 204 });
+          }
+          throw new Error(`Unexpected fetch: ${method} ${url}`);
+        },
+      );
+
+      const result = await agent.run("test env ignored", "/repo");
+      expect(result.output.summary).toBe("env ignored");
+    } finally {
+      if (prevUser === undefined) delete process.env.OPENCODE_SERVER_USERNAME;
+      else process.env.OPENCODE_SERVER_USERNAME = prevUser;
+      if (prevPass === undefined) delete process.env.OPENCODE_SERVER_PASSWORD;
+      else process.env.OPENCODE_SERVER_PASSWORD = prevPass;
+    }
+  });
+
+  it("redacts server passwords before tail slicing and across all stderr debug logs", async () => {
+    const proc = createMockProcess();
+    proc.kill = vi.fn(() => {
+      proc.emit("close", 0, null);
+      return true;
+    }) as never;
+    mockSpawn.mockReturnValue(proc);
+    vi.mocked(appendDebugLog).mockClear();
+
+    const secret = "super-secret-token-xyz";
+    const stderrSecret = "stderr-inline-secret-456";
+    let rejectRead!: (err: unknown) => void;
+    let promptAttempt = 0;
+    const makeFailingStream = (signal?: AbortSignal | null) => {
+      const stream = new Response(
+        new ReadableStream({
+          start() {
+            // Wait until read rejects.
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+      Object.defineProperty(stream.body!, "getReader", {
+        value: () => ({
+          read: vi.fn(
+            () =>
+              new Promise<ReadableStreamReadResult<Uint8Array>>(
+                (_resolve, reject) => {
+                  rejectRead = reject;
+                  signal?.addEventListener(
+                    "abort",
+                    () => reject(new DOMException("aborted", "AbortError")),
+                    { once: true },
+                  );
+                },
+              ),
+          ),
+          cancel: vi.fn(() => Promise.resolve()),
+        }),
+      });
+      return stream;
+    };
+
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        // Pad stdout so slice(-2048) would start in the middle of the password token.
+        proc.stdout.emit(
+          "data",
+          Buffer.from(`server password ${secret}\n${"a".repeat(2038)}\n`),
+        );
+        proc.stderr.emit(
+          "data",
+          Buffer.from(
+            `auth debug ${secret}\nserver password ${stderrSecret}\n`,
+          ),
+        );
+        return new Response("ok", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        return new Response("not found", { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        return makeFailingStream(init?.signal);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        promptAttempt += 1;
+        if (promptAttempt === 1) {
+          rejectRead(new Error("stream broke"));
+          return jsonResponse({ data: { id: "msg_user" } });
+        }
+        return new Response("post failed", { status: 500 });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    await expect(agent.run("stream failure", "/repo")).rejects.toThrow(
+      "stream broke",
+    );
+    await expect(agent.run("post failure", "/repo")).rejects.toThrow(
+      "failed with 500",
+    );
+    await agent.close();
+
+    const calls = vi.mocked(appendDebugLog).mock.calls;
+    const serializedLogs = JSON.stringify(calls);
+    expect(serializedLogs).not.toContain(secret);
+    expect(serializedLogs).not.toContain("token-xyz");
+    expect(serializedLogs).not.toContain(stderrSecret);
+    expect(calls.some(([event]) => event === "opencode:server:stderr")).toBe(
+      true,
+    );
+    expect(
+      calls.some(([event]) => event === "opencode:message-post:error"),
+    ).toBe(true);
+    expect(
+      calls.some(
+        ([event, data]) =>
+          event === "opencode:stream:error" &&
+          (data as Record<string, unknown>)?.reason === "reader-read-failed",
+      ),
+    ).toBe(true);
+    expect(calls.some(([event]) => event === "opencode:run:error")).toBe(true);
+    expect(calls.some(([event]) => event === "opencode:server:close")).toBe(
+      true,
+    );
+  });
+
+  it("keeps the initial server password after 64KB stdout eviction and ignores newline-separated lines", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    vi.mocked(appendDebugLog).mockClear();
+
+    const v2Sse = (summary: string) => [
+      `data: ${JSON.stringify({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: JSON.stringify({ success: true, summary, key_changes_made: [], key_learnings: [] }) } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e2", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+    ];
+
+    const expectedAuth = `Basic ${Buffer.from("opencode:real-initial-pw").toString("base64")}`;
+    const seenAuthHeaders: Array<string | null> = [];
+    let runCount = 0;
+
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit(
+          "data",
+          Buffer.from(
+            "server password\nnot-a-password\nserver password real-initial-pw\n",
+          ),
+        );
+        return new Response("ok", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        return new Response("not found", { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        runCount += 1;
+        seenAuthHeaders.push(new Headers(init?.headers).get("authorization"));
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        return sseResponse(v2Sse(`run-${runCount}`));
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const first = await agent.run("first", "/repo");
+    expect(first.output.summary).toBe("run-1");
+
+    // Evict the startup line from the 64KB buffer and emit a decoy password line.
+    proc.stdout.emit(
+      "data",
+      Buffer.from(`${"x".repeat(70 * 1024)}\nserver password fake-later-pw\n`),
+    );
+
+    const second = await agent.run("second", "/repo");
+    expect(second.output.summary).toBe("run-2");
+    expect(seenAuthHeaders).toEqual([expectedAuth, expectedAuth]);
+  });
+
+  it("waits at most once per v2 server without a password and exits immediately when already aborted", async () => {
+    vi.useFakeTimers();
+    try {
+      const proc = createMockProcess();
+      mockSpawn.mockReturnValue(proc);
+
+      const v2Sse = [
+        `data: ${JSON.stringify({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: '{"success":true,"summary":"no-pw ok","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+        `data: ${JSON.stringify({ id: "e2", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+      ];
+
+      const abortController = new AbortController();
+      let apiSessionCalls = 0;
+
+      fetchMock.mockImplementation(
+        async (input: unknown, init?: RequestInit) => {
+          const url = new URL(String(input)).pathname;
+          const method = init?.method ?? "GET";
+          if (url === "/global/health") {
+            return new Response("ok", { status: 200 });
+          }
+          if (url === "/session" && method === "POST") {
+            abortController.abort();
+            return new Response("not found", { status: 405 });
+          }
+          if (url === "/api/session" && method === "POST") {
+            apiSessionCalls += 1;
+            if (init?.signal?.aborted) {
+              throw new DOMException("The operation was aborted", "AbortError");
+            }
+            return jsonResponse({ data: { id: "ses_v2" } });
+          }
+          if (url === "/api/event") {
+            return sseResponse(v2Sse);
+          }
+          if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+            return jsonResponse({ data: { id: "msg_user" } });
+          }
+          if (url === "/api/session/ses_v2" && method === "DELETE") {
+            return new Response(null, { status: 204 });
+          }
+          throw new Error(`Unexpected fetch: ${method} ${url}`);
+        },
+      );
+
+      // First run aborts right before POST /api/session enters waitForServerPassword;
+      // it must reject without advancing the 2,000 ms timer.
+      await expect(
+        agent.run("aborted run", "/repo", { signal: abortController.signal }),
+      ).rejects.toThrow("Agent was aborted");
+      expect(apiSessionCalls).toBe(1);
+
+      // Second run on the same server has no password printed: it waits once (2,000 ms)
+      // on /api/session, and all subsequent v2 requests complete without re-stalling.
+      const secondRunPromise = agent.run("second run", "/repo");
+      await vi.advanceTimersByTimeAsync(2_000);
+      const result = await secondRunPromise;
+
+      expect(result.output.summary).toBe("no-pw ok");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("logs provider-error and preserves string error payloads for v2 SSE error events", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    vi.mocked(appendDebugLog).mockClear();
+
+    const v2ErrorSse = [
+      `data: ${JSON.stringify({ id: "e1", type: "session.execution.failed", data: { sessionID: "other-session", error: "ignore me" } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e2", type: "session.execution.failed", data: { sessionID: "ses_v2", error: "quota exceeded" } })}\n\n`,
+    ];
+
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit("data", Buffer.from("server password pw\n"));
+        return new Response("ok", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        return new Response("not found", { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        return sseResponse(v2ErrorSse);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    await expect(agent.run("test v2 error", "/repo")).rejects.toThrow(
+      "OpenCode provider error: quota exceeded",
+    );
+
+    expect(vi.mocked(appendDebugLog)).toHaveBeenCalledWith(
+      "opencode:stream:provider-error",
+      {
+        sessionId: "ses_v2",
+        type: null,
+        code: null,
+        message: "quota exceeded",
+        retryable: false,
+      },
+    );
+  });
+
+  it("keeps v1 routes when POST /session succeeds with data.id", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ healthy: true, version: "1.3.13" }))
+      .mockResolvedValueOnce(jsonResponse({ data: { id: "session-123" } }))
+      .mockResolvedValueOnce(
+        sseResponse(
+          finalAnswerEvents("v1 ok", {
+            input: 1,
+            output: 1,
+            read: 0,
+            write: 0,
+          }),
+        ),
+      )
+      .mockResolvedValueOnce(promptAsyncResponse())
+      .mockResolvedValueOnce(jsonResponse(true));
+
+    const result = await agent.run("test", "/repo");
+
+    expect(result.output.summary).toBe("v1 ok");
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([
+      "http://127.0.0.1:8765/global/health",
+      "http://127.0.0.1:8765/session",
+      "http://127.0.0.1:8765/global/event",
+      "http://127.0.0.1:8765/session/session-123/prompt_async",
+      "http://127.0.0.1:8765/session/session-123",
+    ]);
+  });
+
+  it("sends v2 location, permissions, and model on POST /api/session and avoids double-counting session.usage.updated", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    const v2Agent = new OpenCodeAgent({
+      model: "localmock/local-test",
+      schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+      fetch: fetchMock as never,
+    });
+
+    const v2Sse = [
+      `data: ${JSON.stringify({ id: "e1", type: "session.usage.updated", data: { sessionID: "ses_v2", tokens: { input: 120, output: 45, cache: { read: 0, write: 0 } } } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e2", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: '{"success":true,"summary":"v2 model ok","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e3", type: "session.step.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", tokens: { input: 120, output: 45, cache: { read: 0, write: 0 } } } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e4", type: "session.usage.updated", data: { sessionID: "ses_v2", tokens: { input: 240, output: 90, cache: { read: 10, write: 2 } } } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e5", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+    ];
+
+    let sessionBody: unknown = null;
+    let promptBody: unknown = null;
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit("data", Buffer.from("server password pw\n"));
+        return new Response("ok", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        return new Response("not found", { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        sessionBody = JSON.parse(String(init?.body));
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        return sseResponse(v2Sse);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        promptBody = JSON.parse(String(init?.body));
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const result = await v2Agent.run("test v2 model", "/repo");
+
+    expect(result.output.summary).toBe("v2 model ok");
+    expect(sessionBody).toEqual({
+      location: { directory: "/repo" },
+      permissions: [{ action: "*", resource: "*", effect: "allow" }],
+      model: { providerID: "localmock", id: "local-test" },
+    });
+    expect(promptBody).toEqual({
+      text: expect.stringContaining("test v2 model"),
+    });
+    expect(promptBody).not.toHaveProperty("model");
+    expect(result.usage).toEqual({
+      inputTokens: 240,
+      outputTokens: 90,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 2,
+    });
+  });
+
+  it("does not double-count cumulative session.usage.updated across a v2 continuation turn", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    let eventCall = 0;
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit("data", Buffer.from("server password pw\n"));
+        return new Response("ok", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        return new Response("not found", { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        eventCall += 1;
+        if (eventCall === 1) {
+          return sseResponse([
+            `data: ${JSON.stringify({ id: "e1", type: "session.step.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", tokens: { input: 100, output: 20, cache: { read: 0, write: 0 } } } })}\n\n`,
+            `data: ${JSON.stringify({ id: "e2", type: "session.usage.updated", data: { sessionID: "ses_v2", tokens: { input: 100, output: 20, cache: { read: 0, write: 0 } } } })}\n\n`,
+            `data: ${JSON.stringify({ id: "e3", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+          ]);
+        }
+        return sseResponse([
+          `data: ${JSON.stringify({ id: "e4", type: "session.text.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_2", ordinal: 0, text: '{"success":true,"summary":"continued ok","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+          `data: ${JSON.stringify({ id: "e5", type: "session.step.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_2", tokens: { input: 80, output: 15, cache: { read: 0, write: 0 } } } })}\n\n`,
+          `data: ${JSON.stringify({ id: "e6", type: "session.usage.updated", data: { sessionID: "ses_v2", tokens: { input: 180, output: 35, cache: { read: 0, write: 0 } } } })}\n\n`,
+          `data: ${JSON.stringify({ id: "e7", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+        ]);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const result = await agent.run("empty first turn", "/repo");
+
+    expect(result.output.summary).toBe("continued ok");
+    expect(result.usage).toEqual({
+      inputTokens: 180,
+      outputTokens: 35,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+    });
+  });
 });
