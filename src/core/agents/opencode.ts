@@ -135,7 +135,8 @@ function extractStreamError(
   }
   if (
     event.data?.sessionID === sessionId &&
-    (event.type === "session.execution.failed" || event.type === "session.error")
+    (event.type === "session.execution.failed" ||
+      event.type === "session.error")
   ) {
     return (
       normalizeStreamError(event.data.error) ??
@@ -230,6 +231,10 @@ const BLANKET_PERMISSION_RULESET = [
   { permission: "*", pattern: "*", action: "allow" },
 ] as const;
 
+const V2_BLANKET_PERMISSION_RULESET = [
+  { action: "*", resource: "*", effect: "allow" },
+] as const;
+
 function extractServerPassword(stdout: string): string | undefined {
   // Wait for a newline-terminated line so split stdout chunks never capture
   // a truncated password prefix.
@@ -273,6 +278,14 @@ function toOpenCodeModel(model: string): {
     providerID: model.slice(0, slashIndex),
     modelID: model.slice(slashIndex + 1),
   };
+}
+
+function toOpenCodeV2Model(model: string): {
+  providerID: string;
+  id: string;
+} {
+  const { providerID, modelID } = toOpenCodeModel(model);
+  return { providerID, id: modelID };
 }
 
 function buildOpencodeChildEnv(): NodeJS.ProcessEnv {
@@ -403,6 +416,19 @@ function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   };
 }
 
+function subtractUsage(total: TokenUsage, prior?: TokenUsage): TokenUsage {
+  if (!prior) return total;
+  return {
+    inputTokens: Math.max(0, total.inputTokens - prior.inputTokens),
+    outputTokens: Math.max(0, total.outputTokens - prior.outputTokens),
+    cacheReadTokens: Math.max(0, total.cacheReadTokens - prior.cacheReadTokens),
+    cacheCreationTokens: Math.max(
+      0,
+      total.cacheCreationTokens - prior.cacheCreationTokens,
+    ),
+  };
+}
+
 const EMPTY_RESPONSE_CONTINUATION_PROMPT =
   "You did not produce a final answer. Continue and provide your final summary now.";
 
@@ -505,6 +531,7 @@ export class OpenCodeAgent implements Agent {
           logStream,
           (usage) => onUsage?.(addUsage(error.usage, usage)),
           onMessage,
+          error.usage,
         );
         result = {
           output: continuation.output,
@@ -787,6 +814,12 @@ export class OpenCodeAgent implements Agent {
     cwd: string,
     signal?: AbortSignal,
   ): Promise<string> {
+    const buildV2SessionBody = () => ({
+      location: { directory: cwd },
+      permissions: V2_BLANKET_PERMISSION_RULESET,
+      ...(this.model ? { model: toOpenCodeV2Model(this.model) } : {}),
+    });
+
     let response: OpenCodeSessionResponse;
     if (server.apiVersion === 2) {
       response = await this.requestJSON<OpenCodeSessionResponse>(
@@ -794,10 +827,7 @@ export class OpenCodeAgent implements Agent {
         "/api/session",
         {
           method: "POST",
-          body: {
-            directory: cwd,
-            permission: BLANKET_PERMISSION_RULESET,
-          },
+          body: buildV2SessionBody(),
           signal,
         },
       );
@@ -826,10 +856,7 @@ export class OpenCodeAgent implements Agent {
           "/api/session",
           {
             method: "POST",
-            body: {
-              directory: cwd,
-              permission: BLANKET_PERMISSION_RULESET,
-            },
+            body: buildV2SessionBody(),
             signal,
           },
         );
@@ -855,6 +882,7 @@ export class OpenCodeAgent implements Agent {
     logStream: WriteStream | null,
     onUsage?: (usage: TokenUsage) => void,
     onMessage?: (text: string) => void,
+    priorSessionUsage?: TokenUsage,
   ): Promise<AgentResult> {
     const streamAbortController = new AbortController();
     const streamSignal = AbortSignal.any([
@@ -951,7 +979,6 @@ export class OpenCodeAgent implements Agent {
           server.apiVersion === 2
             ? {
                 text: prompt,
-                ...(this.model ? { model: toOpenCodeModel(this.model) } : {}),
               }
             : {
                 role: "user",
@@ -1010,12 +1037,14 @@ export class OpenCodeAgent implements Agent {
     }, 15_000);
     stallTimer.unref?.();
 
-    const updateUsage = (
+    let hasCumulativeSessionUsage = false;
+
+    const applyUsage = (
       messageId: string | undefined,
-      tokens?: OpenCodeTokens,
+      nextUsage: TokenUsage,
     ) => {
-      if (!messageId || !tokens) return;
-      usageByMessageId.set(messageId, toUsage(tokens));
+      if (!messageId) return;
+      usageByMessageId.set(messageId, nextUsage);
 
       let nextInputTokens = 0;
       let nextOutputTokens = 0;
@@ -1042,6 +1071,14 @@ export class OpenCodeAgent implements Agent {
         lastUsageSignature = signature;
         onUsage?.({ ...usage });
       }
+    };
+
+    const updateUsage = (
+      messageId: string | undefined,
+      tokens?: OpenCodeTokens,
+    ) => {
+      if (!messageId || !tokens) return;
+      applyUsage(messageId, toUsage(tokens));
     };
 
     const emitText = (partId: string, nextText: string, phase?: string) => {
@@ -1099,10 +1136,19 @@ export class OpenCodeAgent implements Agent {
           emitText(partKey, v2Data.text, "final_answer");
           return false;
         }
+        if (event.type === "session.usage.updated" && v2Data.tokens) {
+          hasCumulativeSessionUsage = true;
+          usageByMessageId.clear();
+          applyUsage(
+            sessionId,
+            subtractUsage(toUsage(v2Data.tokens), priorSessionUsage),
+          );
+          return false;
+        }
         if (
-          (event.type === "session.step.ended" ||
-            event.type === "session.usage.updated") &&
-          v2Data.tokens
+          event.type === "session.step.ended" &&
+          v2Data.tokens &&
+          !hasCumulativeSessionUsage
         ) {
           updateUsage(v2Data.assistantMessageID ?? sessionId, v2Data.tokens);
           return false;
@@ -1317,7 +1363,8 @@ export class OpenCodeAgent implements Agent {
       throw new Error(buildProviderErrorMessage(streamErrorInfo));
     }
 
-    // A stream that closes before `session.idle` is not a finished turn, so
+    // A stream that closes before turn completion (`session.idle` in v1 or
+    // `session.execution.succeeded` in v2) is not a finished turn, so
     // both success returns below stay gated on it even when answer text or
     // structured output already arrived. This must also stay a plain Error:
     // only the completed-but-empty case further down raises

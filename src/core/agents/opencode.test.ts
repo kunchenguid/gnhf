@@ -2127,7 +2127,12 @@ describe("OpenCodeAgent", () => {
       .mockResolvedValueOnce(jsonResponse({ data: { id: "session-123" } }))
       .mockResolvedValueOnce(
         sseResponse(
-          finalAnswerEvents("v1 ok", { input: 1, output: 1, read: 0, write: 0 }),
+          finalAnswerEvents("v1 ok", {
+            input: 1,
+            output: 1,
+            read: 0,
+            write: 0,
+          }),
         ),
       )
       .mockResolvedValueOnce(promptAsyncResponse())
@@ -2143,5 +2148,126 @@ describe("OpenCodeAgent", () => {
       "http://127.0.0.1:8765/session/session-123/prompt_async",
       "http://127.0.0.1:8765/session/session-123",
     ]);
+  });
+
+  it("sends v2 location, permissions, and model on POST /api/session and avoids double-counting session.usage.updated", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    const v2Agent = new OpenCodeAgent({
+      model: "localmock/local-test",
+      schema: DEFAULT_AGENT_OUTPUT_SCHEMA,
+      fetch: fetchMock as never,
+    });
+
+    const v2Sse = [
+      `data: ${JSON.stringify({ id: "e1", type: "session.usage.updated", data: { sessionID: "ses_v2", tokens: { input: 120, output: 45, cache: { read: 0, write: 0 } } } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e2", type: "session.text.delta", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", ordinal: 0, delta: '{"success":true,"summary":"v2 model ok","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e3", type: "session.step.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", tokens: { input: 120, output: 45, cache: { read: 0, write: 0 } } } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e4", type: "session.usage.updated", data: { sessionID: "ses_v2", tokens: { input: 240, output: 90, cache: { read: 10, write: 2 } } } })}\n\n`,
+      `data: ${JSON.stringify({ id: "e5", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+    ];
+
+    let sessionBody: unknown = null;
+    let promptBody: unknown = null;
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit("data", Buffer.from("server password pw\n"));
+        return new Response("ok", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        return new Response("not found", { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        sessionBody = JSON.parse(String(init?.body));
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        return sseResponse(v2Sse);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        promptBody = JSON.parse(String(init?.body));
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const result = await v2Agent.run("test v2 model", "/repo");
+
+    expect(result.output.summary).toBe("v2 model ok");
+    expect(sessionBody).toEqual({
+      location: { directory: "/repo" },
+      permissions: [{ action: "*", resource: "*", effect: "allow" }],
+      model: { providerID: "localmock", id: "local-test" },
+    });
+    expect(promptBody).toEqual({
+      text: expect.stringContaining("test v2 model"),
+    });
+    expect(promptBody).not.toHaveProperty("model");
+    expect(result.usage).toEqual({
+      inputTokens: 240,
+      outputTokens: 90,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 2,
+    });
+  });
+
+  it("does not double-count cumulative session.usage.updated across a v2 continuation turn", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+
+    let eventCall = 0;
+    fetchMock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (url === "/global/health") {
+        proc.stdout.emit("data", Buffer.from("server password pw\n"));
+        return new Response("ok", { status: 200 });
+      }
+      if (url === "/session" && method === "POST") {
+        return new Response("not found", { status: 405 });
+      }
+      if (url === "/api/session" && method === "POST") {
+        return jsonResponse({ data: { id: "ses_v2" } });
+      }
+      if (url === "/api/event") {
+        eventCall += 1;
+        if (eventCall === 1) {
+          return sseResponse([
+            `data: ${JSON.stringify({ id: "e1", type: "session.step.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_1", tokens: { input: 100, output: 20, cache: { read: 0, write: 0 } } } })}\n\n`,
+            `data: ${JSON.stringify({ id: "e2", type: "session.usage.updated", data: { sessionID: "ses_v2", tokens: { input: 100, output: 20, cache: { read: 0, write: 0 } } } })}\n\n`,
+            `data: ${JSON.stringify({ id: "e3", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+          ]);
+        }
+        return sseResponse([
+          `data: ${JSON.stringify({ id: "e4", type: "session.text.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_2", ordinal: 0, text: '{"success":true,"summary":"continued ok","key_changes_made":[],"key_learnings":[]}' } })}\n\n`,
+          `data: ${JSON.stringify({ id: "e5", type: "session.step.ended", data: { sessionID: "ses_v2", assistantMessageID: "msg_2", tokens: { input: 80, output: 15, cache: { read: 0, write: 0 } } } })}\n\n`,
+          `data: ${JSON.stringify({ id: "e6", type: "session.usage.updated", data: { sessionID: "ses_v2", tokens: { input: 180, output: 35, cache: { read: 0, write: 0 } } } })}\n\n`,
+          `data: ${JSON.stringify({ id: "e7", type: "session.execution.succeeded", data: { sessionID: "ses_v2" } })}\n\n`,
+        ]);
+      }
+      if (url === "/api/session/ses_v2/prompt" && method === "POST") {
+        return jsonResponse({ data: { id: "msg_user" } });
+      }
+      if (url === "/api/session/ses_v2" && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const result = await agent.run("empty first turn", "/repo");
+
+    expect(result.output.summary).toBe("continued ok");
+    expect(result.usage).toEqual({
+      inputTokens: 180,
+      outputTokens: 35,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+    });
   });
 });
