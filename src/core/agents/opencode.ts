@@ -60,10 +60,12 @@ interface OpenCodeStreamErrorInfo {
   message?: string;
 }
 
+type OpenCodeStreamErrorPayload = OpenCodeStreamErrorInfo | string;
+
 interface OpenCodeStreamEvent {
   directory?: string;
   type?: string;
-  error?: OpenCodeStreamErrorInfo;
+  error?: OpenCodeStreamErrorPayload;
   data?: {
     sessionID?: string;
     assistantMessageID?: string;
@@ -71,17 +73,17 @@ interface OpenCodeStreamEvent {
     delta?: string;
     text?: string;
     tokens?: OpenCodeTokens;
-    error?: OpenCodeStreamErrorInfo;
+    error?: OpenCodeStreamErrorPayload;
   };
   payload?: {
     type?: string;
-    error?: OpenCodeStreamErrorInfo;
+    error?: OpenCodeStreamErrorPayload;
     properties?: {
       sessionID?: string;
       field?: string;
       delta?: string;
       partID?: string;
-      error?: OpenCodeStreamErrorInfo;
+      error?: OpenCodeStreamErrorPayload;
       part?: {
         id?: string;
         messageID?: string;
@@ -110,18 +112,44 @@ const RETRYABLE_PROVIDER_ERROR_TYPES = new Set([
   "overloaded_error",
 ]);
 
+function normalizeStreamError(
+  error: OpenCodeStreamErrorPayload | undefined,
+): OpenCodeStreamErrorInfo | null {
+  if (typeof error === "string") {
+    const trimmed = error.trim();
+    return trimmed.length > 0 ? { message: trimmed } : null;
+  }
+  if (error && typeof error === "object") {
+    return error;
+  }
+  return null;
+}
+
 function extractStreamError(
   event: OpenCodeStreamEvent,
   sessionId: string,
 ): OpenCodeStreamErrorInfo | null {
-  if (event.type === "error" && event.error) {
-    return event.error;
+  if (event.type === "error") {
+    const topLevelError = normalizeStreamError(event.error);
+    if (topLevelError) return topLevelError;
+  }
+  if (
+    event.data?.sessionID === sessionId &&
+    (event.type === "session.execution.failed" || event.type === "session.error")
+  ) {
+    return (
+      normalizeStreamError(event.data.error) ??
+      normalizeStreamError(event.error) ?? { message: event.type }
+    );
   }
   const payload = event.payload;
   if (!payload) return null;
   if (payload.type === "error" || payload.type === "session.error") {
     if (payload.properties?.sessionID !== sessionId) return null;
-    return payload.error ?? payload.properties?.error ?? null;
+    return (
+      normalizeStreamError(payload.error) ??
+      normalizeStreamError(payload.properties?.error)
+    );
   }
   return null;
 }
@@ -163,6 +191,7 @@ interface OpenCodeServer {
   cwd: string;
   detached: boolean;
   password?: string;
+  passwordWaitCompleted: boolean;
   port: number;
   readyPromise: Promise<void>;
   stderr: string;
@@ -204,16 +233,24 @@ const BLANKET_PERMISSION_RULESET = [
 function extractServerPassword(stdout: string): string | undefined {
   // Wait for a newline-terminated line so split stdout chunks never capture
   // a truncated password prefix.
-  const match = stdout.match(/server password\s+(\S+)\r?\n/);
+  const match = stdout.match(/server password[ \t]+(\S+)\r?\n/);
   return match?.[1];
 }
 
 function redactServerOutput(text: string, password?: string): string {
-  let redacted = text.replace(/(server password\s+)\S+/g, "$1<redacted>");
+  let redacted = text.replace(/(server password[ \t]+)\S+/g, "$1<redacted>");
   if (password) {
     redacted = redacted.split(password).join("<redacted>");
   }
   return redacted;
+}
+
+function redactServerOutputTail(
+  text: string,
+  password?: string,
+  maxLength = 2048,
+): string {
+  return redactServerOutput(text, password).slice(-maxLength);
 }
 
 function buildStructuredOutputFormat(schema: AgentOutputSchema) {
@@ -494,16 +531,10 @@ export class OpenCodeAgent implements Agent {
         elapsedMs: Date.now() - runStartedAt,
         error: serializeError(error),
         serverStderr: this.server
-          ? redactServerOutput(
-              this.server.stderr.slice(-2048),
-              this.server.password,
-            )
+          ? redactServerOutputTail(this.server.stderr, this.server.password)
           : undefined,
         serverStdout: this.server
-          ? redactServerOutput(
-              this.server.stdout.slice(-2048),
-              this.server.password,
-            )
+          ? redactServerOutputTail(this.server.stdout, this.server.password)
           : undefined,
         serverClosed: this.server?.closed ?? true,
       });
@@ -572,6 +603,7 @@ export class OpenCodeAgent implements Agent {
       closed: false,
       cwd,
       detached,
+      passwordWaitCompleted: false,
       port,
       readyPromise: Promise.resolve(),
       stderr: "",
@@ -603,13 +635,14 @@ export class OpenCodeAgent implements Agent {
             }
           } else {
             mirroredLineCount += 1;
+            const redactedLine = redactServerOutput(line, server.password);
             appendDebugLog("opencode:server:stderr", {
               port: server.port,
               line:
-                line.length > maxMirroredLineLength
-                  ? `${line.slice(0, maxMirroredLineLength)}…`
-                  : line,
-              truncated: line.length > maxMirroredLineLength,
+                redactedLine.length > maxMirroredLineLength
+                  ? `${redactedLine.slice(0, maxMirroredLineLength)}…`
+                  : redactedLine,
+              truncated: redactedLine.length > maxMirroredLineLength,
             });
           }
         }
@@ -619,12 +652,18 @@ export class OpenCodeAgent implements Agent {
 
     child.stdout.on("data", (data: Buffer) => {
       server.stdout += data.toString();
-      if (server.stdout.length > maxOutput) {
-        server.stdout = server.stdout.slice(-maxOutput);
+      if (!server.password) {
+        const pw = extractServerPassword(server.stdout);
+        if (pw) {
+          server.password = pw;
+        }
       }
-      const pw = extractServerPassword(server.stdout);
-      if (pw) {
-        server.password = pw;
+      if (server.stdout.length > maxOutput) {
+        server.stdout = (
+          server.password
+            ? redactServerOutput(server.stdout, server.password)
+            : server.stdout
+        ).slice(-maxOutput);
       }
     });
 
@@ -632,7 +671,10 @@ export class OpenCodeAgent implements Agent {
       const text = data.toString();
       server.stderr += text;
       if (server.stderr.length > maxOutput) {
-        server.stderr = server.stderr.slice(-maxOutput);
+        server.stderr = redactServerOutput(
+          server.stderr,
+          server.password,
+        ).slice(-maxOutput);
       }
       mirrorStderrChunk(text);
     });
@@ -647,8 +689,8 @@ export class OpenCodeAgent implements Agent {
         port: server.port,
         code,
         signal: closeSignal,
-        stderr: redactServerOutput(server.stderr.slice(-2048), server.password),
-        stdout: redactServerOutput(server.stdout.slice(-2048), server.password),
+        stderr: redactServerOutputTail(server.stderr, server.password),
+        stdout: redactServerOutputTail(server.stdout, server.password),
       });
       if (this.server === server) {
         this.server = null;
@@ -676,14 +718,8 @@ export class OpenCodeAgent implements Agent {
           port,
           elapsedMs: Date.now() - spawnedAt,
           error: serializeError(error),
-          stderr: redactServerOutput(
-            server.stderr.slice(-2048),
-            server.password,
-          ),
-          stdout: redactServerOutput(
-            server.stdout.slice(-2048),
-            server.password,
-          ),
+          stderr: redactServerOutputTail(server.stderr, server.password),
+          stdout: redactServerOutputTail(server.stdout, server.password),
         });
         await this.shutdownServer();
         throw error;
@@ -803,9 +839,6 @@ export class OpenCodeAgent implements Agent {
     const sessionId = response.id ?? response.data?.id;
     if (!sessionId) {
       throw new Error("opencode createSession returned no session id");
-    }
-    if (response.data?.id && !response.id) {
-      server.apiVersion = 2;
     }
     appendDebugLog("opencode:session:create", {
       sessionId,
@@ -943,7 +976,7 @@ export class OpenCodeAgent implements Agent {
           elapsedMs: Date.now() - messagePostStartedAt,
           error: serializeError(error),
           serverClosed: server.closed,
-          serverStderr: server.stderr.slice(-2048),
+          serverStderr: redactServerOutputTail(server.stderr, server.password),
           streamTelemetry: buildTelemetry(),
         });
         streamAbortController.abort();
@@ -1072,14 +1105,6 @@ export class OpenCodeAgent implements Agent {
           v2Data.tokens
         ) {
           updateUsage(v2Data.assistantMessageID ?? sessionId, v2Data.tokens);
-          return false;
-        }
-        if (
-          event.type === "session.execution.failed" ||
-          event.type === "session.error"
-        ) {
-          streamErrorInfo = v2Data.error ??
-            event.error ?? { message: event.type };
           return false;
         }
         return event.type === "session.execution.succeeded";
@@ -1220,7 +1245,10 @@ export class OpenCodeAgent implements Agent {
             reason: "reader-read-failed",
             error: serializeError(error),
             serverClosed: server.closed,
-            serverStderr: server.stderr.slice(-2048),
+            serverStderr: redactServerOutputTail(
+              server.stderr,
+              server.password,
+            ),
             telemetry: buildTelemetry(),
           });
           if (isAbortError(error)) {
@@ -1452,36 +1480,56 @@ export class OpenCodeAgent implements Agent {
     server: OpenCodeServer,
     signal?: AbortSignal,
   ): Promise<void> {
-    if (server.password || server.closed) {
+    if (
+      server.password ||
+      server.closed ||
+      server.passwordWaitCompleted ||
+      signal?.aborted
+    ) {
       return;
     }
     const existing = extractServerPassword(server.stdout);
     if (existing) {
       server.password = existing;
+      server.passwordWaitCompleted = true;
       return;
     }
     await new Promise<void>((resolve) => {
       let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
+      const cleanup = () => {
         clearTimeout(timer);
         server.child.stdout.off("data", onData);
-        server.child.off("close", finish);
-        signal?.removeEventListener("abort", finish);
+        server.child.off("close", onComplete);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onComplete = () => {
+        if (settled) return;
+        settled = true;
+        server.passwordWaitCompleted = true;
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
       };
       const onData = () => {
-        const pw = extractServerPassword(server.stdout);
-        if (pw) {
-          server.password = pw;
-          finish();
+        if (!server.password) {
+          const pw = extractServerPassword(server.stdout);
+          if (pw) {
+            server.password = pw;
+          }
+        }
+        if (server.password) {
+          onComplete();
         }
       };
-      const timer = setTimeout(finish, 2_000);
+      const timer = setTimeout(onComplete, 2_000);
       server.child.stdout.on("data", onData);
-      server.child.on("close", finish);
-      signal?.addEventListener("abort", finish, { once: true });
+      server.child.on("close", onComplete);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -1490,12 +1538,15 @@ export class OpenCodeAgent implements Agent {
     path: string,
     options: RequestOptions,
   ): Promise<Response> {
+    const signal = withTimeoutSignal(options.signal, options.timeoutMs);
     if (server.apiVersion === 2) {
-      await this.waitForServerPassword(server, options.signal);
+      await this.waitForServerPassword(server, signal);
     }
     const headers = new Headers(options.headers);
-    const serverPassword =
-      server.password ?? extractServerPassword(server.stdout);
+    if (!server.password) {
+      server.password = extractServerPassword(server.stdout);
+    }
+    const serverPassword = server.password;
     if (serverPassword && !headers.has("authorization")) {
       headers.set(
         "authorization",
@@ -1506,7 +1557,6 @@ export class OpenCodeAgent implements Agent {
       headers.set("content-type", "application/json");
     }
 
-    const signal = withTimeoutSignal(options.signal, options.timeoutMs);
     const startedAt = Date.now();
     let response: Response;
     try {
