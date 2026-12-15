@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.54](https://github.com/kunchenguid/gnhf/compare/gnhf-v0.1.53...gnhf-v0.1.54) (2026-12-14)
+
+
+### Bug Fixes
+
+* **agents:** support OpenCode v2 API, Basic auth, and SSE events ([#256](https://github.com/kunchenguid/gnhf/issues/256)) ([34983c8](https://github.com/kunchenguid/gnhf/commit/34983c8d459ac7c96b314b1bc5aa5070c1598210))
+* prevent infinite loop when extracting malformed agent JSON ([#254](https://github.com/kunchenguid/gnhf/issues/254)) ([f39f309](https://github.com/kunchenguid/gnhf/commit/f39f30912f1bacdd535ae265736ef624469031b9))
+
 ## [0.1.53](https://github.com/kunchenguid/gnhf/compare/gnhf-v0.1.52...gnhf-v0.1.53) (2026-11-16)
 
 
