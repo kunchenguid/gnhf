@@ -67,7 +67,7 @@ gnhf \
   "<worker prompt>"
 ```
 
-Use `--model <model>` to select a model for a run. For config defaults and agent-specific restrictions, follow the README [Configuration](../../README.md#configuration).
+Use `--model <model>` to select a model for a run. For config defaults and agent-specific restrictions, follow [Configuration](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md#configuration) in the gnhf reference.
 
 Before launch:
 
@@ -158,7 +158,7 @@ Report mode, agent, branch, status, changes, verification, stop-condition result
 
 ## Agent
 
-The supported `--agent` roster comes from `gnhf --help`; the [Agents table](../../README.md#agents) in the GNHF README owns per-agent requirements. Do not hard-code the roster.
+The supported `--agent` roster comes from `gnhf --help`; the [Agents table](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md#agents) in the gnhf reference owns per-agent requirements. Do not hard-code the roster.
 
 - Default to the agent the user explicitly requested, or the one already configured and authenticated locally.
 - `codex`: repo-aware code work or review-heavy tasks.
