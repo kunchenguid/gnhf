@@ -96,7 +96,7 @@ Claude プランの利用枠を使い切った場合は、枠がリセットさ�
 3 ラウンド続けて失敗すると実行を終了します。
 gnhf は [ralph](https://ghuntley.com/ralph/) や [autoresearch](https://github.com/karpathy/autoresearch) と同系統のツールです。
 
-[リファレンス](docs/reference.md)：すべてのオプション、設定ファイル、各エージェントのセットアップ、worktree、デバッグログ
+[リファレンス](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md)：すべてのオプション、設定ファイル、各エージェントのセットアップ、worktree、デバッグログ
 
 ## コントリビュート
 

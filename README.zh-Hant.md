@@ -96,7 +96,7 @@ Claude 方案的用量額度用罄時，gnhf 會等額度重設後繼續執行�
 連續三輪失敗後結束執行。
 gnhf 和 [ralph](https://ghuntley.com/ralph/) 及 [autoresearch](https://github.com/karpathy/autoresearch) 屬於同一類工具。
 
-[參考文件](docs/reference.md)：所有命令列選項、設定檔、各代理程式的設定、工作樹和除錯日誌
+[參考文件](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md)：所有命令列選項、設定檔、各代理程式的設定、工作樹和除錯日誌
 
 ## 參與貢獻
 

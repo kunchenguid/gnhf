@@ -96,7 +96,7 @@ mục tiêu → tác tử thực hiện một thay đổi → thành công? comm
 Ba vòng thất bại liên tiếp sẽ kết thúc lượt chạy.
 gnhf cùng nhóm công cụ với [ralph](https://ghuntley.com/ralph/) và [autoresearch](https://github.com/karpathy/autoresearch).
 
-[Tài liệu tham khảo](docs/reference.md): mọi tùy chọn, tệp cấu hình, cách thiết lập từng tác tử, worktree và nhật ký gỡ lỗi
+[Tài liệu tham khảo](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md): mọi tùy chọn, tệp cấu hình, cách thiết lập từng tác tử, worktree và nhật ký gỡ lỗi
 
 ## Đóng góp
 

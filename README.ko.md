@@ -96,7 +96,7 @@ Claude 요금제의 사용량 한도에 도달하면 gnhf는 한도가 초기화
 세 라운드가 연속으로 실패하면 실행을 종료합니다.
 gnhf는 [ralph](https://ghuntley.com/ralph/), [autoresearch](https://github.com/karpathy/autoresearch)와 같은 계열의 도구입니다.
 
-[참조 문서](docs/reference.md): 모든 옵션, 설정 파일, 에이전트별 설정, 워크트리 및 디버그 로그
+[참조 문서](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md): 모든 옵션, 설정 파일, 에이전트별 설정, 워크트리 및 디버그 로그
 
 ## 기여하기
 

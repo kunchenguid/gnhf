@@ -96,7 +96,7 @@ Ziel → Agent ändert eine Sache → Erfolg? Commit : zurücksetzen → notes.m
 Drei fehlgeschlagene Runden in Folge beenden den Lauf.
 gnhf gehört zur selben Familie wie [ralph](https://ghuntley.com/ralph/) und [autoresearch](https://github.com/karpathy/autoresearch).
 
-[Referenz](docs/reference.md): alle Optionen, die Konfigurationsdatei, die Einrichtung der Agenten, Worktrees und Debug-Protokolle
+[Referenz](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md): alle Optionen, die Konfigurationsdatei, die Einrichtung der Agenten, Worktrees und Debug-Protokolle
 
 ## Mitwirken
 

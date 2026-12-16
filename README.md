@@ -96,7 +96,7 @@ goal  →  agent makes one change  →  works? commit : roll back  →  notes.md
 Three failed rounds in a row end the run.
 gnhf is in the family of [ralph](https://ghuntley.com/ralph/) and [autoresearch](https://github.com/karpathy/autoresearch).
 
-[Reference](docs/reference.md): every flag, the config file, each agent's setup, worktrees and debug logs
+[Reference](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md): every flag, the config file, each agent's setup, worktrees and debug logs
 
 ## Contributing
 

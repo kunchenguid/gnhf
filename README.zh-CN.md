@@ -96,7 +96,7 @@ Claude 套餐的用量额度耗尽时，gnhf 会等待额度重置后继续运�
 连续三轮失败后结束运行。
 gnhf 和 [ralph](https://ghuntley.com/ralph/) 及 [autoresearch](https://github.com/karpathy/autoresearch) 属于同一类工具。
 
-[参考文档](docs/reference.md)：所有命令行选项、配置文件、各智能体的设置、工作树和调试日志
+[参考文档](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md)：所有命令行选项、配置文件、各智能体的设置、工作树和调试日志
 
 ## 参与贡献
 

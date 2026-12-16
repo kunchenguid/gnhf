@@ -96,7 +96,7 @@ gnhf --worktree "..." &               # عدة وكلاء في مستودع وا
 ينتهي التشغيل بعد ثلاث جولات فاشلة متتالية.
 ينتمي gnhf إلى الفئة نفسها التي ينتمي إليها [ralph](https://ghuntley.com/ralph/) و[autoresearch](https://github.com/karpathy/autoresearch).
 
-[المرجع](docs/reference.md): جميع خيارات سطر الأوامر، وملف الإعدادات، وإعداد كل وكيل، وأشجار العمل، وسجلات التصحيح
+[المرجع](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md): جميع خيارات سطر الأوامر، وملف الإعدادات، وإعداد كل وكيل، وأشجار العمل، وسجلات التصحيح
 
 ## المساهمة
 

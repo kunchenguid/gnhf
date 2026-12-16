@@ -96,7 +96,7 @@ objectif → l’agent fait une modification → réussite ? commit : annuler �
 Trois tours ratés d’affilée mettent fin à l’exécution.
 gnhf est de la même famille que [ralph](https://ghuntley.com/ralph/) et [autoresearch](https://github.com/karpathy/autoresearch).
 
-[Référence](docs/reference.md) : toutes les options, le fichier de configuration, la configuration de chaque agent, les worktrees et les journaux de débogage
+[Référence](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md) : toutes les options, le fichier de configuration, la configuration de chaque agent, les worktrees et les journaux de débogage
 
 ## Contribuer
 

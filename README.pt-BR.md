@@ -96,7 +96,7 @@ objetivo → o agente faz uma mudança → funcionou? commit : desfazer → note
 Três rodadas com falha seguidas encerram a execução.
 O gnhf faz parte da mesma família que [ralph](https://ghuntley.com/ralph/) e [autoresearch](https://github.com/karpathy/autoresearch).
 
-[Referência](docs/reference.md): todas as opções, o arquivo de configuração, a configuração de cada agente, worktrees e logs de depuração
+[Referência](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md): todas as opções, o arquivo de configuração, a configuração de cada agente, worktrees e logs de depuração
 
 ## Como contribuir
 

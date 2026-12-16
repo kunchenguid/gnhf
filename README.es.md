@@ -96,7 +96,7 @@ objetivo → el agente hace un cambio → ¿funciona? commit : revertir → note
 Tres rondas fallidas seguidas terminan la ejecución.
 gnhf es de la misma familia que [ralph](https://ghuntley.com/ralph/) y [autoresearch](https://github.com/karpathy/autoresearch).
 
-[Referencia](docs/reference.md): todas las opciones, el archivo de configuración, cómo configurar cada agente, los worktrees y los registros de depuración
+[Referencia](https://github.com/kunchenguid/gnhf/blob/main/docs/reference.md): todas las opciones, el archivo de configuración, cómo configurar cada agente, los worktrees y los registros de depuración
 
 ## Contribuciones
 
