@@ -101,6 +101,11 @@ function shouldUseWindowsShell(
   }
 }
 
+// The Rovo CLI (`rovo`) replaces `acli rovodev` and takes `serve` directly.
+function isRovoCli(bin: string): boolean {
+  return /(^|[\\/])rovo(\.(exe|cmd|bat))?$/i.test(bin);
+}
+
 function terminateRovoDevProcess(
   child: ReturnType<typeof spawn>,
   platform: NodeJS.Platform,
@@ -301,7 +306,7 @@ export class RovoDevAgent implements Agent {
     const child = this.spawnFn(
       this.bin,
       [
-        "rovodev",
+        ...(isRovoCli(this.bin) ? [] : ["rovodev"]),
         "serve",
         ...(this.extraArgs ?? []),
         "--disable-session-token",
