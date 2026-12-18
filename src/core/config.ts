@@ -637,7 +637,7 @@ function serializeConfig(config: Config): string {
     "# Custom paths to native agent binaries (optional)",
     "# Paths may be absolute, bare executable names on PATH,",
     "# ~-prefixed, or relative to this config directory.",
-    "# Note: rovodev overrides must point to an acli-compatible binary.",
+    "# Note: rovodev overrides must point to an acli-compatible binary or to rovo.",
     "# agentPathOverride:",
     "#   claude: /path/to/custom-claude",
     "#   codex: /path/to/custom-codex",

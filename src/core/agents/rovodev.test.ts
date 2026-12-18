@@ -311,6 +311,37 @@ describe("RovoDevAgent", () => {
     );
   });
 
+  it.each([
+    ["rovo", "linux"],
+    ["/home/me/.local/bin/rovo", "linux"],
+    ["C:\\Users\\me\\AppData\\Local\\Programs\\rovo\\bin\\rovo.cmd", "win32"],
+  ] as const)(
+    "runs the Rovo CLI at %s as `rovo serve`",
+    async (bin, platform) => {
+      const proc = createMockProcess();
+      mockSpawn.mockReturnValue(proc);
+      const rovoAgent = new RovoDevAgent(schemaPath, {
+        bin,
+        extraArgs: ["--profile", "work"],
+        fetch: fetchMock as typeof fetch,
+        getPort,
+        platform,
+      });
+
+      fetchMock.mockResolvedValueOnce(jsonResponse({ status: "healthy" }));
+
+      await expect(rovoAgent["ensureServer"]("/repo")).resolves.toMatchObject({
+        port: 8765,
+      });
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        bin,
+        ["serve", "--profile", "work", "--disable-session-token", "8765"],
+        expect.objectContaining({ cwd: "/repo" }),
+      );
+    },
+  );
+
   it("waits 90 seconds for the server to become healthy before timing out", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
