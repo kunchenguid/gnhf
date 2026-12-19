@@ -59,8 +59,9 @@ export function stripAnsi(s: string): string {
 // Drop them and keep plain text; tabs and carriage returns become spaces.
 const TERMINAL_CONTROL_PATTERN = new RegExp(
   [
-    // OSC, DCS, SOS, PM and APC strings, ended by BEL or ST
-    "\\x1b[\\]PX^_][\\s\\S]*?(?:\\x07|\\x1b\\\\)",
+    // OSC, DCS, SOS, PM and APC strings, ended by BEL or ST. An unfinished
+    // string stops at the next escape, so the text is scanned once.
+    "\\x1b[\\]PX^_][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)?",
     // CSI sequences
     "\\x1b\\[[0-?]*[ -/]*[@-~]",
     // C1 CSI introducer and its sequence

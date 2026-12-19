@@ -1745,6 +1745,13 @@ describe("sanitizeTerminalText", () => {
   it("keeps wide and emoji text unchanged", () => {
     expect(sanitizeTerminalText("中文 👨‍👩‍👧 ok")).toBe("中文 👨‍👩‍👧 ok");
   });
+
+  it("removes many unfinished escape strings in one pass", () => {
+    const text = "\x1b]x".repeat(50_000) + "\x1b[mtail";
+    const start = performance.now();
+    expect(sanitizeTerminalText(text)).toBe("tail");
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
 });
 
 describe("terminal control text in rendered content", () => {
