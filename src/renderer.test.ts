@@ -1733,9 +1733,9 @@ describe("sanitizeTerminalText", () => {
       sanitizeTerminalText(
         "\x1b[31mred\x1b[0m \x1b[2K\x1b[5Aup \x1b]0;title\x07osc " +
           "\x1b]8;;https://x.test\x1b\\link\x1b]8;;\x1b\\ \x9b2Jc1 bell\x07 " +
-          "\x1bPdcs\x1b\\done \x1b7saved\x1b8",
+          "\x1bPdcs\x1b\\done \x1b7saved\x1b8 \x1b(Bsgr0\x1b[m \x1b)0g1",
       ),
-    ).toBe("red up osc link c1 bell done saved");
+    ).toBe("red up osc link c1 bell done saved sgr0 g1");
   });
 
   it("turns tabs and carriage returns into spaces and keeps newlines", () => {

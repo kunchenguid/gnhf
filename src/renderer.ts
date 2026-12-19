@@ -65,8 +65,9 @@ const TERMINAL_CONTROL_PATTERN = new RegExp(
     "\\x1b\\[[0-?]*[ -/]*[@-~]",
     // C1 CSI introducer and its sequence
     "\\x9b[0-?]*[ -/]*[@-~]",
-    // Other two-character escapes, then any lone escape
-    "\\x1b[ -~]?",
+    // Other escapes, with any intermediate bytes removed together with their
+    // final byte, then any lone escape
+    "\\x1b[ -/]*[0-~]?",
     // Remaining C0 controls (except tab, newline, vertical tab, form feed and
     // carriage return), DEL and C1 controls
     "[\\x00-\\x08\\x0e-\\x1f\\x7f-\\x9f]",
