@@ -53,6 +53,33 @@ export function stripAnsi(s: string): string {
   return s.replace(/\x1b\[[0-9;]*m/g, "");
 }
 
+// Agent output and prompts can carry their own escape sequences and control
+// characters. Written into a cell they move the cursor or change modes behind
+// the renderer's back, so later diff-only frames land in the wrong place.
+// Drop them and keep plain text; tabs and carriage returns become spaces.
+const TERMINAL_CONTROL_PATTERN = new RegExp(
+  [
+    // OSC, DCS, SOS, PM and APC strings, ended by BEL or ST. An unfinished
+    // string stops at the next escape, so the text is scanned once.
+    "\\x1b[\\]PX^_][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)?",
+    // CSI sequences
+    "\\x1b\\[[0-?]*[ -/]*[@-~]",
+    // C1 CSI introducer and its sequence
+    "\\x9b[0-?]*[ -/]*[@-~]",
+    // Other escapes, with any intermediate bytes removed together with their
+    // final byte, then any lone escape
+    "\\x1b[ -/]*[0-~]?",
+    // Remaining C0 controls (except tab, newline, vertical tab, form feed and
+    // carriage return), DEL and C1 controls
+    "[\\x00-\\x08\\x0e-\\x1f\\x7f-\\x9f]",
+  ].join("|"),
+  "g",
+);
+
+export function sanitizeTerminalText(s: string): string {
+  return s.replace(TERMINAL_CONTROL_PATTERN, "").replace(/[\t\v\f\r]/g, " ");
+}
+
 // ── Cell-based render functions ──────────────────────────────
 
 function spacedLabel(text: string): string {
@@ -209,6 +236,10 @@ export function renderAgentMessageCells(
   status: string,
   lastAgentError?: string | null,
 ): Cell[][] {
+  message = message ? sanitizeTerminalText(message) : message;
+  lastAgentError = lastAgentError
+    ? sanitizeTerminalText(lastAgentError)
+    : lastAgentError;
   const lines: string[] = [];
   if (status === "waiting") {
     lines.push("waiting (backoff)...");
@@ -554,7 +585,11 @@ export function buildContentCells(
 
   const titleCells = renderTitleCells(agentName);
   const titleSpacer = titleCells[1] ?? [];
-  const promptLines = wordWrap(prompt, CONTENT_WIDTH, MAX_PROMPT_LINES);
+  const promptLines = wordWrap(
+    sanitizeTerminalText(prompt),
+    CONTENT_WIDTH,
+    MAX_PROMPT_LINES,
+  );
   const promptRows: Cell[][] = [];
   for (let i = 0; i < MAX_PROMPT_LINES; i++) {
     const pl = promptLines[i] ?? "";
@@ -855,6 +890,10 @@ export class Renderer {
       process.stdin.on("data", (data) => {
         if (data[0] === 3) {
           this.onInterrupt();
+        } else if (data[0] === 12) {
+          // Ctrl+L: repaint everything, as in most terminal programs.
+          this.needsFullRedraw = true;
+          if (this.interval) this.render();
         }
       });
     }
@@ -973,7 +1012,10 @@ export class Renderer {
     );
 
     if (this.needsFullRedraw || resized) {
-      process.stdout.write("\x1b[H" + nextCells.map(rowToString).join("\n"));
+      // Erase first so nothing left by stray output survives the redraw.
+      process.stdout.write(
+        "\x1b[2J\x1b[H" + nextCells.map(rowToString).join("\n"),
+      );
       this.needsFullRedraw = false;
     } else {
       const changes = diffFrames(this.prevCells, nextCells);
