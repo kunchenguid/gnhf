@@ -8,7 +8,7 @@ vi.mock("node:child_process", () => ({
 
 import { execFileSync, spawn } from "node:child_process";
 import { PiAgent } from "./pi.js";
-import { buildAgentOutputSchema } from "./types.js";
+import { buildAgentOutputSchema, RateLimitAgentError } from "./types.js";
 
 const mockSpawn = vi.mocked(spawn);
 
@@ -506,6 +506,62 @@ describe("PiAgent", () => {
 
     await expect(promise).rejects.toThrow("pi reported error: auth failed");
   });
+
+  it("keeps ordinary Pi-reported errors as plain failures", async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    const agent = new PiAgent();
+
+    const promise = agent.run("test prompt", "/work/dir");
+    emitJson(proc, {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage: "Codex error: rate limit exceeded, retry in 2s",
+        content: finalOutput(),
+      },
+    });
+    proc.emit("close", 0);
+
+    const error = await promise.catch((err: unknown) => err);
+    expect(error).not.toBeInstanceOf(RateLimitAgentError);
+    expect((error as Error).message).toBe(
+      "pi reported error: Codex error: rate limit exceeded, retry in 2s",
+    );
+  });
+
+  it.each([
+    "Codex error: The usage limit has been reached",
+    "You have hit your usage limit. Try again later.",
+    "usage limit exceeded for this billing window",
+  ])(
+    "reports a Pi usage-limit error as a rate limit: %s",
+    async (errorMessage) => {
+      const proc = createMockProcess();
+      mockSpawn.mockReturnValue(proc);
+      const agent = new PiAgent();
+
+      const promise = agent.run("test prompt", "/work/dir");
+      emitJson(proc, {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage,
+          content: "",
+        },
+      });
+      proc.emit("close", 0);
+
+      const error = await promise.catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(RateLimitAgentError);
+      const rateLimit = error as RateLimitAgentError;
+      expect(rateLimit.message).toBe("pi usage limit reached");
+      expect(rateLimit.resumeAt).toBeNull();
+      expect(rateLimit.detail).toBe(`pi reported error: ${errorMessage}`);
+    },
+  );
 
   it("rejects spawn errors", async () => {
     const proc = createMockProcess();
