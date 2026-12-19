@@ -14,6 +14,7 @@ import {
   buildFrameCells,
   buildContentCells,
   generateSideMeteorShower,
+  sanitizeTerminalText,
 } from "./renderer.js";
 import { rowToString } from "./renderer-diff.js";
 import { MockOrchestrator } from "./mock-orchestrator.js";
@@ -1723,5 +1724,185 @@ describe("Renderer resizing", () => {
       stdoutWrite.mockRestore();
       vi.useRealTimers();
     }
+  });
+});
+
+describe("sanitizeTerminalText", () => {
+  it("removes escape sequences and control characters from agent text", () => {
+    expect(
+      sanitizeTerminalText(
+        "\x1b[31mred\x1b[0m \x1b[2K\x1b[5Aup \x1b]0;title\x07osc " +
+          "\x1b]8;;https://x.test\x1b\\link\x1b]8;;\x1b\\ \x9b2Jc1 bell\x07 " +
+          "\x1bPdcs\x1b\\done \x1b7saved\x1b8",
+      ),
+    ).toBe("red up osc link c1 bell done saved");
+  });
+
+  it("turns tabs and carriage returns into spaces and keeps newlines", () => {
+    expect(sanitizeTerminalText("a\tb\r\nc\rd")).toBe("a b \nc d");
+  });
+
+  it("keeps wide and emoji text unchanged", () => {
+    expect(sanitizeTerminalText("中文 👨‍👩‍👧 ok")).toBe("中文 👨‍👩‍👧 ok");
+  });
+});
+
+describe("terminal control text in rendered content", () => {
+  const hasControl = (text: string) =>
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(text);
+
+  it("never puts agent message control characters into cells", () => {
+    const lines = renderAgentMessage(
+      "\x1b[2J\x1b[Hdone\ttests \x1b[32mpassing\x1b[0m",
+      "running",
+    );
+    const plain = lines.map(stripAnsi);
+    expect(plain.join("\n")).toContain("done tests passing");
+    expect(plain.some(hasControl)).toBe(false);
+  });
+
+  it("never puts agent error control characters into cells", () => {
+    const lines = renderAgentMessage(
+      null,
+      "waiting",
+      "\x1b]0;hijack\x07spawn failed\x1b[K",
+    );
+    const plain = lines.map(stripAnsi);
+    expect(plain.join("\n")).toContain("spawn failed");
+    expect(plain.some(hasControl)).toBe(false);
+  });
+
+  it("never puts prompt control characters into cells", () => {
+    const state = new MockOrchestrator().getState();
+    const rows = buildContentCells(
+      "fix \x1b[1Athe\x07 build",
+      "claude",
+      state,
+      "00:00:00",
+      0,
+    );
+    const plain = rows.map(rowToString).map(stripAnsi);
+    expect(plain.join("\n")).toContain("fix the build");
+    expect(plain.some(hasControl)).toBe(false);
+  });
+});
+
+describe("Renderer repaint", () => {
+  function withTtyRenderer(
+    run: (ctx: {
+      output: () => string;
+      clear: () => void;
+      sendKey: (byte: number) => void;
+    }) => void,
+  ) {
+    vi.useFakeTimers();
+    let dataHandler: ((data: Buffer) => void) | null = null;
+    const originalIsTTY = process.stdin.isTTY;
+    const originalSetRawMode = (
+      process.stdin as NodeJS.ReadStream & {
+        setRawMode?: (mode: boolean) => void;
+      }
+    ).setRawMode;
+    const originalResume = process.stdin.resume;
+    const originalPause = process.stdin.pause;
+    const originalOn = process.stdin.on;
+    const originalRemoveAllListeners = process.stdin.removeAllListeners;
+    const dimensionDescriptors = (["columns", "rows"] as const).map((key) =>
+      Object.getOwnPropertyDescriptor(process.stdout, key),
+    );
+    Object.defineProperties(process.stdout, {
+      columns: { configurable: true, value: 120 },
+      rows: { configurable: true, value: 40 },
+    });
+    Object.defineProperty(process.stdin, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(process.stdin, "setRawMode", {
+      configurable: true,
+      value: vi.fn(() => process.stdin),
+    });
+    process.stdin.resume = vi.fn();
+    process.stdin.pause = vi.fn();
+    process.stdin.on = vi.fn(
+      (event: string, handler: (...args: unknown[]) => void) => {
+        if (event === "data") {
+          dataHandler = handler as (data: Buffer) => void;
+        }
+        return process.stdin;
+      },
+    ) as typeof process.stdin.on;
+    process.stdin.removeAllListeners = vi.fn(() => process.stdin);
+    const stdoutWrite = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    const renderer = new Renderer(
+      new MockOrchestrator() as unknown as Orchestrator,
+      "ship it",
+      "codex",
+      vi.fn(),
+      { meteorFrequency: 0 },
+    );
+
+    try {
+      renderer.start();
+      run({
+        output: () => stdoutWrite.mock.calls.map(([chunk]) => chunk).join(""),
+        clear: () => stdoutWrite.mockClear(),
+        sendKey: (byte) => {
+          if (!dataHandler) throw new Error("expected a stdin data handler");
+          (dataHandler as (data: Buffer) => void)(Buffer.from([byte]));
+        },
+      });
+    } finally {
+      renderer.stop();
+      Object.defineProperty(process.stdin, "isTTY", {
+        configurable: true,
+        value: originalIsTTY,
+      });
+      Object.defineProperty(process.stdin, "setRawMode", {
+        configurable: true,
+        value: originalSetRawMode,
+      });
+      process.stdin.resume = originalResume;
+      process.stdin.pause = originalPause;
+      process.stdin.on = originalOn;
+      process.stdin.removeAllListeners = originalRemoveAllListeners;
+      (["columns", "rows"] as const).forEach((key, index) => {
+        const descriptor = dimensionDescriptors[index];
+        if (descriptor) Object.defineProperty(process.stdout, key, descriptor);
+        else Reflect.deleteProperty(process.stdout, key);
+      });
+      stdoutWrite.mockRestore();
+      vi.useRealTimers();
+    }
+  }
+
+  it("erases the screen before a full redraw", () => {
+    withTtyRenderer(({ output }) => {
+      const first = output();
+      const eraseIdx = first.indexOf("\x1b[2J");
+      expect(eraseIdx).toBeGreaterThanOrEqual(0);
+      expect(eraseIdx).toBeLessThan(first.indexOf("g n h f"));
+    });
+  });
+
+  it("repaints the whole frame on ctrl+l", () => {
+    withTtyRenderer(({ output, clear, sendKey }) => {
+      clear();
+      vi.advanceTimersByTime(200);
+      expect(output()).not.toContain("\x1b[2J");
+      expect(stripAnsi(output())).not.toContain("ship it");
+
+      clear();
+      sendKey(12);
+      expect(output()).toContain("\x1b[2J");
+      expect(stripAnsi(output())).toContain("ship it");
+
+      clear();
+      vi.advanceTimersByTime(200);
+      expect(output()).not.toContain("\x1b[2J");
+    });
   });
 });
