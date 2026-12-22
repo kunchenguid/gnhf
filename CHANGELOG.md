@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.55](https://github.com/kunchenguid/gnhf/compare/gnhf-v0.1.54...gnhf-v0.1.55) (2026-12-21)
+
+
+### Features
+
+* **agents:** run Rovo Dev through the Rovo CLI ([#259](https://github.com/kunchenguid/gnhf/issues/259)) ([a858e34](https://github.com/kunchenguid/gnhf/commit/a858e34baf60907e45086c437019ef3768f468ef))
+
+
+### Bug Fixes
+
+* **renderer:** keep agent output from garbling the TUI ([#261](https://github.com/kunchenguid/gnhf/issues/261)) ([65f497c](https://github.com/kunchenguid/gnhf/commit/65f497c5413505a4ecaae7acc097a73dbc72d277))
+
 ## [0.1.54](https://github.com/kunchenguid/gnhf/compare/gnhf-v0.1.53...gnhf-v0.1.54) (2026-12-14)
 
 
