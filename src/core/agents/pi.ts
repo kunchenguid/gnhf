@@ -3,6 +3,7 @@ import { createWriteStream } from "node:fs";
 import {
   buildAgentOutputSchema,
   parseAgentOutput,
+  RateLimitAgentError,
   type Agent,
   type AgentOutput,
   type AgentOutputSchema,
@@ -25,6 +26,17 @@ interface PiAgentDeps {
 }
 
 type JsonRecord = Record<string, unknown>;
+
+// Providers behind pi (for example Codex on a ChatGPT subscription) reject an
+// exhausted usage window with a plain error message and no reset time. Match
+// only usage-window wording, so short-lived "rate limit" errors stay ordinary
+// failures.
+const USAGE_LIMIT_PATTERN =
+  /\busage limit\b.*\b(?:reached|exceeded|hit)\b|\b(?:reached|exceeded|hit)\b.*\busage limit\b/i;
+
+function isUsageLimitMessage(message: string): boolean {
+  return USAGE_LIMIT_PATTERN.test(message);
+}
 
 function shouldUseWindowsShell(
   bin: string,
@@ -377,7 +389,16 @@ export class PiAgent implements Agent {
                 "error",
                 "message",
               ]) ?? compactJson(latestAssistantMessage);
-            reject(new Error(`pi reported error: ${errorMessage}`));
+            const detail = `pi reported error: ${errorMessage}`;
+            reject(
+              stopReason === "error" && isUsageLimitMessage(errorMessage)
+                ? new RateLimitAgentError(
+                    "pi usage limit reached",
+                    detail,
+                    null,
+                  )
+                : new Error(detail),
+            );
             return;
           }
         }
