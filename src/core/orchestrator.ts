@@ -932,8 +932,8 @@ ${this.pendingCommitFailure}
   // standing `lastAgentError` is the provider's own account of the wait, worth
   // keeping if the leash aborts; on the overage path it is an unrelated
   // leftover, so `clearAgentErrorOnAbort` stops it displacing the abort reason.
-  // Returns "stop" when the run must end, either because the wait budget is
-  // spent or a stop arrived.
+  // Returns "stop" when the run must end: the run-time deadline has passed,
+  // the wait budget is spent, or a stop arrived.
   private async waitForUsageWindowReset(options: {
     waitMs: number;
     resumeAt: Date | null;
@@ -950,6 +950,15 @@ ${this.pendingCommitFailure}
       rollBackIteration,
       clearAgentErrorOnAbort,
     } = options;
+    // Checked before the wait budget so a result that arrives after the
+    // deadline ends the run instead of logging and starting a wait.
+    const runTimeAbortReason = this.getRunTimeAbortReason();
+    if (runTimeAbortReason) {
+      if (rollBackIteration) this.state.currentIteration--;
+      if (clearAgentErrorOnAbort) this.state.lastAgentError = null;
+      this.abort(runTimeAbortReason);
+      return "stop";
+    }
     const nextTotalWaitMs = this.totalRateLimitWaitMs + waitMs;
     const maxRateLimitWaitMs = this.limits.maxRateLimitWaitMs;
     if (
@@ -1051,7 +1060,21 @@ ${this.pendingCommitFailure}
     );
   }
 
-  private interruptibleSleep(ms: number): Promise<void> {
+  private interruptibleSleep(requestedMs: number): Promise<void> {
+    // Every wait (backoff, usage window) goes through here, so capping at the
+    // deadline keeps a provider reset hours away from outliving --max-run-time;
+    // the loop's next deadline check then ends the run.
+    const { maxRunTimeMs } = this.limits;
+    const ms =
+      maxRunTimeMs === undefined
+        ? requestedMs
+        : Math.max(
+            0,
+            Math.min(
+              requestedMs,
+              this.state.startTime.getTime() + maxRunTimeMs - Date.now(),
+            ),
+          );
     return new Promise((resolve) => {
       this.activeAbortController = new AbortController();
       const timer = setTimeout(() => {
