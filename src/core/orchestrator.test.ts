@@ -497,8 +497,13 @@ describe("Orchestrator stop limits", () => {
     orchestrator.on("abort", abort);
 
     const startPromise = orchestrator.start();
-    // Just past the deadline, far short of the 5h reset.
-    await vi.advanceTimersByTimeAsync(60_000);
+    // The attempt used 10s, so 50s remain: one millisecond short of that the
+    // run is still waiting, which rules out an early abort and a fresh 60s wait.
+    await vi.advanceTimersByTimeAsync(49_999);
+    expect(orchestrator.getState().status).toBe("waiting");
+    expect(abort).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
 
     expect(abort).toHaveBeenCalledWith("max run time reached (60000ms)");
     expect(agent.run).toHaveBeenCalledTimes(1);
