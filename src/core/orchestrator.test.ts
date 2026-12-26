@@ -428,6 +428,83 @@ describe("Orchestrator stop limits", () => {
     expect(abort).toHaveBeenCalledWith("max run time reached (30000ms)");
   });
 
+  it("ends with the runtime-limit reason, starting no usage-window wait, when the agent is rate-limited after the deadline", async () => {
+    vi.useFakeTimers();
+    const resumeAt = new Date(Date.now() + 5 * 60 * 60_000);
+    const agent: Agent = {
+      name: "claude",
+      run: vi.fn(async () => {
+        vi.advanceTimersByTime(60_000);
+        throw new RateLimitAgentError(
+          "claude usage limit reached",
+          "claude exited with code 1: usage limit",
+          resumeAt,
+        );
+      }),
+    };
+    const orchestrator = new Orchestrator(
+      config,
+      agent,
+      runInfo,
+      "ship it",
+      "/repo",
+      0,
+      { maxRunTimeMs: 30_000 },
+    );
+    const abort = vi.fn();
+    orchestrator.on("abort", abort);
+
+    const startPromise = orchestrator.start();
+    // No clock movement: a correct run has already ended, while a run that
+    // entered the usage-window wait is still asleep until the reset.
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(
+      mockAppendDebugLog.mock.calls.filter(([event]) =>
+        String(event).endsWith(":wait:start"),
+      ),
+    ).toEqual([]);
+    expect(orchestrator.getState().status).not.toBe("waiting");
+    expect(abort).toHaveBeenCalledWith("max run time reached (30000ms)");
+    expect(agent.run).toHaveBeenCalledTimes(1);
+    await startPromise;
+  });
+
+  it("cuts a usage-window wait that starts before the max run time at the deadline", async () => {
+    vi.useFakeTimers();
+    const resumeAt = new Date(Date.now() + 5 * 60 * 60_000);
+    const agent: Agent = {
+      name: "claude",
+      run: vi.fn(async () => {
+        vi.advanceTimersByTime(10_000);
+        throw new RateLimitAgentError(
+          "claude usage limit reached",
+          "claude exited with code 1: usage limit",
+          resumeAt,
+        );
+      }),
+    };
+    const orchestrator = new Orchestrator(
+      config,
+      agent,
+      runInfo,
+      "ship it",
+      "/repo",
+      0,
+      { maxRunTimeMs: 60_000 },
+    );
+    const abort = vi.fn();
+    orchestrator.on("abort", abort);
+
+    const startPromise = orchestrator.start();
+    // Just past the deadline, far short of the 5h reset.
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(abort).toHaveBeenCalledWith("max run time reached (60000ms)");
+    expect(agent.run).toHaveBeenCalledTimes(1);
+    await startPromise;
+  });
+
   it("aborts after the iteration when the agent reports should_fully_stop and stopWhen is set", async () => {
     const agent: Agent = {
       name: "claude",

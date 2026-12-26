@@ -932,8 +932,8 @@ ${this.pendingCommitFailure}
   // standing `lastAgentError` is the provider's own account of the wait, worth
   // keeping if the leash aborts; on the overage path it is an unrelated
   // leftover, so `clearAgentErrorOnAbort` stops it displacing the abort reason.
-  // Returns "stop" when the run must end, either because the wait budget is
-  // spent or a stop arrived.
+  // Returns "stop" when the run must end: the run-time deadline has passed,
+  // the wait budget is spent, or a stop arrived.
   private async waitForUsageWindowReset(options: {
     waitMs: number;
     resumeAt: Date | null;
